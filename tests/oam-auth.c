@@ -315,6 +315,121 @@ static void test_flags_regression_not_reintroduced(void)
 	}
 }
 
+static void test_loid_challenge_and_non_loid_nak(void)
+{
+	static const uint8_t expected_hdr[] = {0x11, 0x11, 0x11, 5, 2, 0, 37, 1};
+	static const uint8_t expected_nak[] = {0x11, 0x11, 0x11, 5, 2, 0, 2, 2, 1};
+	struct pon_oam_identity loid_id = {
+		.mac = {2, 1, 2, 3, 4, 5},
+		.loid_configured = true,
+	};
+	struct pon_oam_session session;
+	uint8_t input[PON_OAM_FRAME_MAX], output[PON_OAM_FRAME_MAX];
+	size_t i;
+
+	/* Blank password is valid: 24-byte right-aligned LOID + 12 zero bytes. */
+	memcpy(loid_id.loid, "0012345678", 10);
+	reset_session(&session);
+	frame(input, PON_OAM_CTC_TYPE_AUTH);
+	input[22] = PON_OAM_CTC_AUTH_CHALLENGE;
+	input[23] = 0;
+	input[24] = 1;
+	input[25] = PON_OAM_CTC_AUTH_TYPE_LOID;
+	assert(pon_oam_receive(&session, &loid_id, input, 60, output) == 63);
+	assert(!memcmp(output + 18, expected_hdr, sizeof(expected_hdr)));
+	for (i = 26; i < 40; i++)
+		assert(output[i] == 0);
+	assert(!memcmp(output + 40, "0012345678", 10));
+	for (i = 50; i < 62; i++)
+		assert(output[i] == 0);
+	assert(output[62] == 0);
+	assert(session.auth == PON_AUTH_CHALLENGE);
+
+	/* Explicit password + implicit 0x0101 challenge form. */
+	memcpy(loid_id.password, "secret", 6);
+	input[23] = 1;
+	input[24] = 1;
+	assert(pon_oam_receive(&session, &loid_id, input, 60, output) == 63);
+	assert(!memcmp(output + 40, "0012345678", 10));
+	for (i = 50; i < 56; i++)
+		assert(output[i] == 0);
+	assert(!memcmp(output + 56, "secret", 6));
+
+	/* Unconfigured LOID (MAC-auth lines) still answers with factory pair. */
+	reset_session(&session);
+	input[23] = 0;
+	input[24] = 1;
+	input[25] = PON_OAM_CTC_AUTH_TYPE_LOID;
+	assert(pon_oam_receive(&session, &identity, input, 60, output) == 63);
+	assert(!memcmp(output + 46, "user", 4));
+	assert(!memcmp(output + 54, "password", 8));
+
+	/* Non-LOID challenge returns a 60-byte zero-padded NAK requesting LOID. */
+	input[25] = 3;
+	assert(pon_oam_receive(&session, &loid_id, input, 60, output) == 60);
+	assert(!memcmp(output + 18, expected_nak, sizeof(expected_nak)));
+	for (i = 27; i < 60; i++)
+		assert(output[i] == 0);
+}
+
+static void test_post_auth_revision_and_vendor_tail_updates(void)
+{
+	struct pon_oam_session session;
+	uint8_t local_info[PON_OAM_FRAME_MAX], peer[PON_OAM_FRAME_MAX], output[PON_OAM_FRAME_MAX];
+	uint8_t peer_local[14] = {1, 0, 1, 0, 0x0f, 5, 0xee, 0, 0x11, 0x22, 0x33, 0x44, 0x55, 0};
+	unsigned int generation;
+	size_t len;
+
+	reset_session(&session);
+	len = pon_oam_information(&session, &identity, local_info);
+	assert(len >= 60);
+	pon_oam_information_sent(&session, local_info);
+
+	/* Establish discovery with LOCAL_STABLE and Remote echo. */
+	memset(peer, 0, sizeof(peer));
+	memcpy(peer, "\x01\x80\xc2\0\0\x02", 6);
+	memcpy(peer + 6, "\x00\x13\x25\0\0\0", 6);
+	peer[12] = 0x88;
+	peer[13] = 9;
+	peer[14] = 3;
+	peer[15] = 0;
+	peer[16] = 0x50;
+	peer[17] = 0;
+	peer[18] = 1;
+	peer[19] = 16;
+	memcpy(peer + 20, peer_local, sizeof(peer_local));
+	peer[34] = 2;
+	peer[35] = 16;
+	memcpy(peer + 36, local_info + 20, 14);
+	assert(pon_oam_receive(&session, &identity, peer, 60, output) == PON_OAM_HANDLED);
+	assert(session.local_echoed && pon_oam_discovery_complete(&session));
+
+	/* Accept LOID authentication. */
+	assert(send_result(&session, PON_OAM_CTC_AUTH_ACCEPT, 0, 0) == PON_OAM_HANDLED);
+	assert(session.auth == PON_AUTH_ACCEPTED && session.auth_succeeded);
+	generation = session.generation;
+
+	/* Live 10G-EPON OLT updates revision 1 -> 0 after auth while stable+echoed. */
+	peer[21] = 0;
+	peer[22] = 0;
+	assert(pon_oam_receive(&session, &identity, peer, 60, output) == PON_OAM_HANDLED);
+	assert(session.generation == generation);
+	assert(session.local_echoed && session.auth == PON_AUTH_ACCEPTED && session.auth_succeeded);
+
+	/* Vendor-specific tail update also keeps discovery and auth intact. */
+	peer[30] ^= 0xff;
+	assert(pon_oam_receive(&session, &identity, peer, 60, output) == PON_OAM_HANDLED);
+	assert(session.generation == generation);
+	assert(session.local_echoed && session.auth == PON_AUTH_ACCEPTED && session.auth_succeeded);
+
+	/* Dropping LOCAL_STABLE while changing revision must reset the session. */
+	peer[16] = 0x08;
+	peer[22] = 2;
+	assert(pon_oam_receive(&session, &identity, peer, 60, output) == PON_OAM_HANDLED);
+	assert(session.generation == generation + 1);
+	assert(session.auth == PON_AUTH_WAITING && !session.auth_succeeded);
+}
+
 int main(void)
 {
 	test_three_set_progress();
@@ -324,6 +439,8 @@ int main(void)
 	test_challenge_does_not_revoke_result();
 	test_duration_and_reset();
 	test_flags_regression_not_reintroduced();
-	puts("PASS: OEM SET progress/result gates, bounded auth, challenge persistence, duration/reset, flags");
+	test_loid_challenge_and_non_loid_nak();
+	test_post_auth_revision_and_vendor_tail_updates();
+	puts("PASS: OEM SET progress/result gates, bounded auth, challenge persistence, duration/reset, flags, LOID/NAK, post-auth revision");
 	return 0;
 }

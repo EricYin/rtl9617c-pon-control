@@ -286,11 +286,13 @@ static int receive_information(struct pon_oam_session *session, const uint8_t *i
 	 * echo before accepting authentication for the next session. */
 	echoed = remote && session->have_sent && !memcmp(remote, session->last_local, PON_OAM_INFO_VALUE_LEN);
 	/* OLTs may rewrite the vendor-specific tail of the Local TLV while the
-	 * discovery state stays stable.  Only the version/revision/state/config
-	 * fields define a new session; comparing the whole value made every such
-	 * update reset the OAM session before it could send Remote echo. */
+	 * discovery state stays stable, and may update only their revision
+	 * (bytes 1..2) after authentication while staying LOCAL_STABLE and
+	 * echoing our Local TLV.  Compare bytes 0..3 normally, and treat a
+	 * revision-only change under LOCAL_STABLE + Remote echo as an
+	 * in-session update rather than a discovery reset. */
 	revision_only = session->have_peer && echoed && (be16(input + 15) & LOCAL_STABLE) &&
-		!memcmp(local, session->peer_local, 4);
+		local[0] == session->peer_local[0] && local[3] == session->peer_local[3];
 	if ((session->have_peer && memcmp(session->peer_local, local, 4) && !revision_only) ||
 	    (session->local_echoed && (!remote || !session->have_sent ||
 				     memcmp(remote, session->last_local, PON_OAM_INFO_VALUE_LEN))))
@@ -464,14 +466,13 @@ static int receive_auth(struct pon_oam_session *session, const struct pon_oam_id
 		output[PON_OAM_CTC_AUTH_REPLY_BYTES - 1] = 0;
 		return PON_OAM_CTC_AUTH_REPLY_BYTES;
 	}
-	/* Non-LOID challenge method (method 2).  The reference capture only
-	 * contains method-1 LOID replies (ref_tx_dump.txt frames 19-21), and
-	 * no stock disassembly of this 27-byte shape was located.  This branch
-	 * is an inferred protocol-completeness fallback inherited from the
-	 * earlier upstream implementation; it is NOT capture-verified. */
+	/* Non-LOID challenge method: respond with CTC auth type 2 (NAK)
+	 * requesting type 1 (LOID), zero-padded to the 60-byte Ethernet
+	 * minimum frame size so both Netlink and AF_PACKET fallback send
+	 * a valid frame (matches stock eponoamd 0x416670 and PonWRT). */
 	set_be16(output + 23, PON_OAM_CTC_AUTH_NON_LOID_BYTES);
 	output[25] = PON_OAM_CTC_AUTH_METHOD_NON_LOID;
-	output[26] = 1; /* trailing method-specific byte; unverified */
+	output[26] = PON_OAM_CTC_AUTH_TYPE_LOID;
 	return PON_OAM_CTC_AUTH_NON_LOID_REPLY_BYTES;
 }
 

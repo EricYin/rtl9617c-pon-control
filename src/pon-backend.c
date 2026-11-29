@@ -192,13 +192,30 @@ static int capabilities_get(struct pon_backend *backend, uint16_t leaf, uint8_t 
 	uint64_t gigabit_mask = 0, fast_mask = 0;
 	int ret;
 
-	(void)backend;
 	if (leaf == 0xc) {
+		unsigned int llids = 1;
+
+		if (backend && backend->device[0]) {
+			char path[544];
+			FILE *file;
+			unsigned int count = 0;
+
+			snprintf(path, sizeof(path), "%s/llid_count", backend->device);
+			file = fopen(path, "r");
+			if (file) {
+				if (fscanf(file, "%u", &count) == 1 && count > 0)
+					llids = count > 255 ? 255 : count;
+				fclose(file);
+			}
+		}
 		value[0] = 1; /* IPv6 aware. */
 		value[1] = 0; /* Transmitter control is local-only, not an OAM capability. */
-		/* Capabilities-3 byte 2 carries the CTC authentication mode.
-		 * 0 is MAC authentication, as used by this Beijing Unicom line. */
-		value[2] = 0;
+		/* CTC 3.0 ONU Capabilities-3 byte 2 is ServiceSLA (number of
+		 * service/LLID queues supported, >= 1; stock eponoamd defaults
+		 * to 1 and PonWRT reports llid_count).  Fall back to 1 when
+		 * sysfs is unavailable so MAC and LOID OLTs both see a valid
+		 * capability response. */
+		value[2] = (uint8_t)llids;
 		return 3;
 	}
 	for (port = 0; port < 4; port++) {
