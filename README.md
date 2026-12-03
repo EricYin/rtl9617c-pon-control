@@ -4,6 +4,8 @@
 
 **Realtek RTL9617C (Taurus) 原生全协议 PON 认证、OAM / OMCI 协议栈与光链路控制套件**
 
+**简体中文** | [English](README_EN.md)
+
 [![License: GPL-2.0](https://img.shields.io/badge/License-GPL--2.0-blue.svg)](LICENSE)
 [![Target: RTL9617C](https://img.shields.io/badge/Target-RTL9617C%20(Taurus)-brightgreen.svg)](https://github.com/crysister/rtl9617c-packages)
 [![Protocols: EPON / GPON / XG-PON / XGS-PON](https://img.shields.io/badge/PON-EPON%20%7C%2010G--EPON%20%7C%20GPON%20%7C%20XG(S)--PON-blueviolet.svg)](#核心卖点)
