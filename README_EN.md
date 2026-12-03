@@ -30,7 +30,7 @@
 ## 🖼️ Live Hardware Showcase (with `luci-app-rtl9617c-pon`)
 
 <div align="center">
-  <img src="docs/images/pon-status.png" alt="RTL9617C Live 10G EPON Registration & Optical DDMI Telemetry" width="95%" />
+  <img src="docs/images/en/pon-status.png" alt="RTL9617C Live 10G EPON Registration & Optical DDMI Telemetry" width="95%" />
   <br />
   <sub>Youhua PT1500-H10 live 10G EPON (Asymmetric) registration, OLT CTC provisioning, and real-time A2h optical DDMI telemetry</sub>
 </div>
