@@ -2,16 +2,16 @@
 
 # 📡 rtl9617c-pon-control
 
-**Native Multi-Protocol PON Authentication, EPON OAM / ITU-T G.988 OMCI Stack & Optical Control Suite for Realtek RTL9617C (Taurus)**
+**Native PON Authentication, EPON OAM / ITU-T G.988 OMCI Stack & Optical Control Suite for Realtek RTL9617C (Taurus)**
 
 [简体中文](README.md) | **English**
 
 [![License: GPL-2.0](https://img.shields.io/badge/License-GPL--2.0-blue.svg)](LICENSE)
 [![Target: RTL9617C](https://img.shields.io/badge/Target-RTL9617C%20(Taurus)-brightgreen.svg)](https://github.com/crysister/rtl9617c-packages/blob/main/README_EN.md)
-[![Protocols: EPON / GPON / XG-PON / XGS-PON](https://img.shields.io/badge/PON-EPON%20%7C%2010G--EPON%20%7C%20GPON%20%7C%20XG(S)--PON-blueviolet.svg)](#key-highlights)
+[![Protocols: 10G EPON / XG-PON](https://img.shields.io/badge/PON-10G--EPON%20(Asymmetric)%20%7C%20XG--PON-blueviolet.svg)](#key-highlights)
 [![OpenWrt / ImmortalWrt](https://img.shields.io/badge/OpenWrt%20%2F%20ImmortalWrt-6.18-orange.svg)](#installation--build)
 
-*100% open-source native userspace PON control plane: completely replaces proprietary vendor `omcid` / `oamd` blobs with native support for EPON, 10G EPON, GPON, XG-PON, and XGS-PON.*
+*100% open-source native userspace PON control plane: completely replaces proprietary vendor `omcid` / `oamd` blobs with live hardware support for 10G EPON (Asymmetric) and XG-PON.*
 
 </div>
 
@@ -20,8 +20,8 @@
 ## ✨ Key Highlights
 
 - **🔓 100% Open-Source Native Protocol Stack**: Zero reliance on proprietary Realtek SDK daemons or ISP binary blobs. Built cleanly in C11 + Rust (statically linked `librtl9617c_omci.a`) implementing EPON OAM and ITU-T G.988 OMCI natively.
-- **🌐 All Six Optical Access Protocols Supported**: One unified control plane seamlessly drives **EPON**, **10G EPON (Asymmetric / Symmetric)**, **GPON**, **XG-PON**, and **XGS-PON**, automatically applying OLT registration and service provisioning from UCI.
-- **🛡️ Complete ISP Identity & Authentication**: Built-in `pon-identity` supports LOID / Password, GPON Serial Number, ONU MAC, and CTC extended authentication (including SHA-256 verification) for major carrier OLTs.
+- **🌐 Verified 10G EPON (Asymmetric) & XG-PON Control**: One unified control plane drives both OAM and OMCI, automatically applying OLT registration and service provisioning from UCI (supported boards such as PT1500-H10 / H01 and TYFZA1 use 10G asymmetric laser heads physically supporting **10G EPON Asymmetric** and **XG-PON**; underlying protocol code remains extensible for other PON modes on compatible optics).
+- **🛡️ Complete ISP Identity & Authentication**: Built-in `pon-identity` supports LOID / Password, ITU-T Serial Number, ONU MAC, and CTC extended authentication (including SHA-256 verification) for major carrier OLTs.
 - **⚡ Lightweight LED & Interface Integration**: Ships with `pon-leds` (`ucode` optical/LOS/Internet LED state machine) and `89-rtl9617c-lan-ports` (deterministic LAN interface naming) with minimal RAM and CPU footprint.
 - **📊 Full Visual Control Plane**: Pairs seamlessly with [luci-app-rtl9617c-pon](https://github.com/crysister/luci-app-rtl9617c-pon/blob/main/README_EN.md) for live BOSA optical DDMI telemetry, OAM/OMCI provisioning, and one-click diagnostics.
 
@@ -43,8 +43,8 @@
 flowchart LR
     UCI["/etc/config/pon<br/>Unified UCI Config"] --> INIT["/etc/init.d/pon<br/>Service Orchestrator"]
     INIT --> ID["pon-identity<br/>SN / MAC / LOID Provisioning"]
-    INIT --> OAMD["pon-oamd (C11)<br/>EPON / 10G-EPON CTC OAM"]
-    INIT --> OMCID["pon-omcid (C11 + Rust)<br/>GPON / XG(S)-PON G.988 OMCI"]
+    INIT --> OAMD["pon-oamd (C11)<br/>10G-EPON CTC OAM"]
+    INIT --> OMCID["pon-omcid (C11 + Rust)<br/>XG-PON / ITU-T G.988 OMCI"]
     OAMD --> DRV["RTL9617C Kernel PON Driver<br/>4f5500000.pon"]
     OMCID --> DRV
     ID --> DRV
@@ -54,8 +54,8 @@ flowchart LR
 
 | Component | Path | Description |
 | :--- | :--- | :--- |
-| **`pon-oamd`** | `/usr/sbin/pon-oamd` | EPON / 10G EPON OAM daemon with CTC extended discovery, LOID/MAC auth, and VLAN port provisioning |
-| **`pon-omcid`** | `/usr/sbin/pon-omcid` | GPON / XG-PON / XGS-PON OMCI daemon backed by the open-source Rust `omci` library (MIB / Schema / Provisioning) |
+| **`pon-oamd`** | `/usr/sbin/pon-oamd` | 10G EPON (Asymmetric) OAM daemon with CTC extended discovery, LOID/MAC auth, and VLAN port provisioning |
+| **`pon-omcid`** | `/usr/sbin/pon-omcid` | XG-PON / ITU-T G.988 OMCI daemon backed by the open-source Rust `omci` library (MIB / Schema / Provisioning) |
 | **`pon-identity`** | `/usr/sbin/pon-identity` | ONU identity configurator (MAC, PON SN, LOID, and password digest injection) |
 | **`pon-status`** | `/usr/sbin/pon-status` | Fast CLI query tool for optical link state, activation stage, and BOSA temperature/power |
 | **`pon-leds.uc`** | `/usr/share/rtl9617c/pon-leds.uc` | Lightweight `ucode` LED controller tracking PON registration, RX LOS, and WAN link |

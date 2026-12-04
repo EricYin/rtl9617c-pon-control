@@ -2,16 +2,16 @@
 
 # 📡 rtl9617c-pon-control
 
-**Realtek RTL9617C (Taurus) 原生全协议 PON 认证、OAM / OMCI 协议栈与光链路控制套件**
+**Realtek RTL9617C (Taurus) 原生 PON 认证、OAM / OMCI 协议栈与光链路控制套件**
 
 **简体中文** | [English](README_EN.md)
 
 [![License: GPL-2.0](https://img.shields.io/badge/License-GPL--2.0-blue.svg)](LICENSE)
 [![Target: RTL9617C](https://img.shields.io/badge/Target-RTL9617C%20(Taurus)-brightgreen.svg)](https://github.com/crysister/rtl9617c-packages)
-[![Protocols: EPON / GPON / XG-PON / XGS-PON](https://img.shields.io/badge/PON-EPON%20%7C%2010G--EPON%20%7C%20GPON%20%7C%20XG(S)--PON-blueviolet.svg)](#核心卖点)
+[![Protocols: 10G EPON / XG-PON](https://img.shields.io/badge/PON-10G--EPON%20(Asymmetric)%20%7C%20XG--PON-blueviolet.svg)](#核心卖点)
 [![OpenWrt / ImmortalWrt](https://img.shields.io/badge/OpenWrt%20%2F%20ImmortalWrt-6.18-orange.svg)](#安装与编译)
 
-*100% 开源原生用户态 PON 控制面：彻底摆脱运营商原厂闭源 `omcid` / `oamd` 二进制，原生支持 EPON / 10G EPON / GPON / XG-PON / XGS-PON。*
+*100% 开源原生用户态 PON 控制面：彻底摆脱运营商原厂闭源 `omcid` / `oamd` 二进制，实机支持 10G EPON（非对称）与 XG-PON 光接入。*
 
 </div>
 
@@ -20,8 +20,8 @@
 ## ✨ 核心卖点
 
 - **🔓 彻底去闭源，纯开源原生协议栈**：不依赖 Realtek 闭源 SDK 或运营商专有守护进程，使用 C11 + Rust（静态链接 `librtl9617c_omci.a`）原生实现 EPON OAM 与 ITU-T G.988 OMCI 协议栈。
-- **🌐 六大光接入协议全覆盖**：一套控制面无缝适配 **EPON**、**10G EPON（非对称 / 对称）**、**GPON**、**XG-PON** 与 **XGS-PON**，自动按 UCI 配置下发 OLT 认证与业务流表。
-- **🛡️ 完整运营商身份与安全认证**：内置 `pon-identity` 支持 LOID / Password、GPON SN、ONU MAC 及 CTC 扩展鉴权（含 SHA-256 校验），适配电信 / 联通 / 移动等主流 OLT 局端。
+- **🌐 10G EPON（非对称）与 XG-PON 实机适配**：一套控制面统一驱动 OAM 与 OMCI，按 UCI 配置自动下发 OLT 认证与业务流表（当前适配机型如 PT1500-H10 / H01、TYFZA1 受板载 10G 非对称激光头物理限制，实际支持 **10G EPON 非对称** 与 **XG-PON**；底层软件栈亦保留对其他标准 PON 模式的协议代码支持）。
+- **🛡️ 完整运营商身份与安全认证**：内置 `pon-identity` 支持 LOID / Password、ITU-T SN、ONU MAC 及 CTC 扩展鉴权（含 SHA-256 校验），适配电信 / 联通 / 移动等主流 OLT 局端。
 - **⚡ 零侵入网口规范化与 LED 联动**：附带 `pon-leds`（`ucode` 轻量化光口/LOS/互联网指示灯联动）与 `89-rtl9617c-lan-ports`（规范 LAN 口命名），极低内存与 CPU 占用。
 - **📊 实机可视化生态闭环**：配合 [luci-app-rtl9617c-pon](https://github.com/crysister/luci-app-rtl9617c-pon) 实现全中文 Web 光功率 DDMI 遥测、OAM/OMCI 认证配置与一键诊断。
 
@@ -43,8 +43,8 @@
 flowchart LR
     UCI["/etc/config/pon<br/>UCI 统一配置"] --> INIT["/etc/init.d/pon<br/>服务编排"]
     INIT --> ID["pon-identity<br/>SN / MAC / LOID 注入"]
-    INIT --> OAMD["pon-oamd (C11)<br/>EPON / 10G-EPON CTC OAM"]
-    INIT --> OMCID["pon-omcid (C11 + Rust)<br/>GPON / XG(S)-PON G.988 OMCI"]
+    INIT --> OAMD["pon-oamd (C11)<br/>10G-EPON CTC OAM"]
+    INIT --> OMCID["pon-omcid (C11 + Rust)<br/>XG-PON / ITU-T G.988 OMCI"]
     OAMD --> DRV["RTL9617C 内核 PON 驱动<br/>4f5500000.pon"]
     OMCID --> DRV
     ID --> DRV
@@ -54,8 +54,8 @@ flowchart LR
 
 | 组件 | 路径 | 说明 |
 | :--- | :--- | :--- |
-| **`pon-oamd`** | `/usr/sbin/pon-oamd` | EPON / 10G EPON OAM 守护进程，支持中国电信 CTC 扩展发现、LOID/MAC 鉴权与端口 VLAN 业务下发 |
-| **`pon-omcid`** | `/usr/sbin/pon-omcid` | GPON / XG-PON / XGS-PON OMCI 守护进程，底层集成开源 Rust `omci` 协议库（MIB / Schema / Provisioning） |
+| **`pon-oamd`** | `/usr/sbin/pon-oamd` | 10G EPON（非对称）OAM 守护进程，支持中国电信 CTC 扩展发现、LOID/MAC 鉴权与端口 VLAN 业务下发 |
+| **`pon-omcid`** | `/usr/sbin/pon-omcid` | XG-PON / ITU-T G.988 OMCI 守护进程，底层集成开源 Rust `omci` 协议库（MIB / Schema / Provisioning） |
 | **`pon-identity`** | `/usr/sbin/pon-identity` | 光猫身份配置工具（ONU MAC、PON SN、LOID 与密码校验注入） |
 | **`pon-status`** | `/usr/sbin/pon-status` | 命令行光链路状态、注册阶段、BOSA 温度/光功率快速查询工具 |
 | **`pon-leds.uc`** | `/usr/share/rtl9617c/pon-leds.uc` | 轻量化 `ucode` 指示灯状态机，实时联动 PON 注册、LOS 失光与拨号灯效 |
