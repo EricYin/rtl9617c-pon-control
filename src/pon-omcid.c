@@ -220,11 +220,14 @@ static unsigned long long omci_restarts(void)
 	return restarts;
 }
 
-static void publish_status_json(const struct omci_observation *observation, const char *starttime,
+static void publish_status_json(const struct omci_agent *agent,
+	const struct omci_observation *observation, const char *starttime,
 	unsigned long long received, unsigned long long transmitted, unsigned long long invalid,
 	const struct omci_business *business, unsigned long long session, unsigned int auth)
 {
 	char activation[PON_OMCI_PATH_BYTES], mac[PON_OMCI_MAC_BYTES];
+	char olt_vendor[8] = "", olt_equipment[24] = "", olt_version[20] = "";
+	int olt_present;
 	char state[PON_OMCI_PATH_BYTES], data_path[PON_OMCI_PATH_BYTES];
 	char protocol[32] = "unknown", ploam_state[32], onu_id[32], omcc[32];
 	char omcc_onu_id[32], ploam_rx[32], ploam_tx[32], mic_errors[32];
@@ -235,6 +238,8 @@ static void publish_status_json(const struct omci_observation *observation, cons
 	FILE *stream;
 	int error = 0;
 
+	olt_present = rtl9617c_omci_olt_identity(agent, olt_vendor, sizeof(olt_vendor),
+	    olt_equipment, sizeof(olt_equipment), olt_version, sizeof(olt_version)) > 0;
 	read_attribute("activation", activation, sizeof(activation));
 	read_attribute("mac", mac, sizeof(mac));
 	read_attribute("state", state, sizeof(state));
@@ -274,7 +279,8 @@ static void publish_status_json(const struct omci_observation *observation, cons
 		"\"mib_upload\":%llu,\"mib_upload_next\":%llu,\"avc\":%llu,"
 		"\"restarts\":%llu,\"paths\":%u,\"paths_error\":%d,"
 		"\"session\":%llu,\"auth\":%u,\"driver_state\":\"%s\","
-		"\"driver_activation\":\"%s\",\"driver_mac\":\"%s\",\"data_path\":\"%s\"}\n",
+		"\"driver_activation\":\"%s\",\"driver_mac\":\"%s\",\"data_path\":\"%s\","
+		"\"olt\":%d,\"olt_vendor\":\"%s\",\"olt_equipment\":\"%s\",\"olt_version\":\"%s\"}\n",
 		(long)getpid(), starttime,
 		(unsigned long long)now.tv_sec * 1000 + now.tv_nsec / 1000000,
 		protocol,
@@ -288,7 +294,10 @@ static void publish_status_json(const struct omci_observation *observation, cons
 		observation->mib_upload, observation->mib_upload_next, observation->avc,
 		observation->restarts,
 		business->length >= 12 ? business->applied[2] | (unsigned int)business->applied[3] << 8 : 0,
-		business->error, session, auth, state, activation, mac, data_path) < 0)
+		business->error, session, auth, state, activation, mac, data_path,
+		olt_present, olt_vendor[0] ? olt_vendor : "-",
+		olt_equipment[0] ? olt_equipment : "-",
+		olt_version[0] ? olt_version : "-") < 0)
 		error = EIO;
 	if (fclose(stream) && !error) error = errno;
 	if (!error && rename(temporary, PON_OMCI_STATUS_JSON)) error = errno;
@@ -389,22 +398,32 @@ static int read_starttime(char output[32])
 
 static int publish_status(const char *path, const char *starttime,
 	unsigned long long received, unsigned long long transmitted, unsigned long long invalid,
-	const struct omci_business *business, unsigned long long session, unsigned int auth)
+	const struct omci_business *business, unsigned long long session, unsigned int auth,
+	const struct omci_agent *agent)
 {
 	struct timespec now;
 	char temporary[512];
+	char olt_vendor[8] = "", olt_equipment[24] = "", olt_version[20] = "";
+	int olt_present;
 	FILE *stream;
 	int error = 0;
+
+	/* ME 131 OLT-G is optional; the empty template yields no vendor ID. */
+	olt_present = rtl9617c_omci_olt_identity(agent, olt_vendor, sizeof(olt_vendor),
+	    olt_equipment, sizeof(olt_equipment), olt_version, sizeof(olt_version)) > 0;
 
 	clock_gettime(CLOCK_BOOTTIME, &now);
 	snprintf(temporary, sizeof(temporary), "%s.%ld", path, (long)getpid());
 	stream = fopen(temporary, "w");
 	if (!stream) return -errno;
-	if (fprintf(stream, "pid=%ld process_start=%s updated_ms=%llu rx=%llu tx=%llu invalid=%llu paths=%u error=%d session=%llu auth=%u\n",
+	if (fprintf(stream, "pid=%ld process_start=%s updated_ms=%llu rx=%llu tx=%llu invalid=%llu paths=%u error=%d session=%llu auth=%u olt=%d olt_vendor=%s olt_equipment=%s olt_version=%s\n",
 	    (long)getpid(), starttime, (unsigned long long)now.tv_sec * 1000 + now.tv_nsec / 1000000,
 	    received, transmitted, invalid,
 	    business->length >= 12 ? business->applied[2] | (unsigned int)business->applied[3] << 8 : 0,
-	    business->error, session, auth) < 0) error = errno;
+	    business->error, session, auth, olt_present,
+	    olt_vendor[0] ? olt_vendor : "-",
+	    olt_equipment[0] ? olt_equipment : "-",
+	    olt_version[0] ? olt_version : "-") < 0) error = errno;
 	if (fclose(stream) && !error) error = errno;
 	if (!error && rename(temporary, path)) error = errno;
 	if (error) unlink(temporary);
@@ -512,9 +531,9 @@ int main(int argc, char **argv)
 			business.error = result ? result : length;
 		} else if (length >= 12) apply_paths(&business, paths, length);
 		result = publish_status(PON_OMCI_STATUS, starttime, received, transmitted, invalid,
-			&business, session, rtl9617c_omci_led_auth(agent));
+			&business, session, rtl9617c_omci_led_auth(agent), agent);
 		if (result) syslog(LOG_ERR, "OMCI status publish failed: %s", strerror(-result));
-		publish_status_json(&observation, starttime, received, transmitted, invalid,
+		publish_status_json(agent, &observation, starttime, received, transmitted, invalid,
 			&business, session, rtl9617c_omci_led_auth(agent));
 		result = poll(&pollfd, 1, PON_OMCI_POLL_MS);
 		if (result < 0) { if (errno == EINTR) continue; break; }

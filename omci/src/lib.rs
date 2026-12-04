@@ -254,6 +254,63 @@ pub unsafe extern "C" fn rtl9617c_omci_paths(agent: *const Agent, output: *mut u
     bytes.len() as i32
 }
 
+
+/// Project the OLT-G (ME 131) identity held by the MIB into NUL-terminated,
+/// whitespace-free strings. Returns 1 when the OLT published a vendor ID,
+/// 0 when the entity is still the empty template, -22 on a bad argument.
+#[no_mangle]
+pub unsafe extern "C" fn rtl9617c_omci_olt_identity(
+    agent: *const Agent,
+    vendor: *mut u8,
+    vendor_capacity: usize,
+    equipment: *mut u8,
+    equipment_capacity: usize,
+    version: *mut u8,
+    version_capacity: usize,
+) -> i32 {
+    let Some(agent) = agent.as_ref() else { return -22 };
+    if vendor.is_null() || equipment.is_null() || version.is_null() {
+        return -22;
+    }
+    if vendor_capacity == 0 || equipment_capacity == 0 || version_capacity == 0 {
+        return -22;
+    }
+    let snapshot = agent.mib.provisioning_snapshot();
+    let mut published = write_olt_text(&snapshot.olt_vendor_id, vendor, vendor_capacity);
+    published |= write_olt_text(&snapshot.olt_equipment_id, equipment, equipment_capacity);
+    published |= write_olt_text(&snapshot.olt_version, version, version_capacity);
+    if published { 1 } else { 0 }
+}
+
+/// OMCI text attributes are space padded, and the daemon publishes its state
+/// as whitespace-delimited key=value tokens, so each field must stay a single
+/// token. Spaces become underscores and trailing padding is dropped.
+fn write_olt_text(text: &str, output: *mut u8, capacity: usize) -> bool {
+    let mut buffer: Vec<u8> = text
+        .bytes()
+        .take_while(|byte| *byte != 0)
+        .map(|byte| {
+            if byte == b' ' || byte < 0x20 || byte >= 0x7f || byte == b'"' || byte == b'\\' {
+                b'_'
+            } else {
+                byte
+            }
+        })
+        .collect();
+    while buffer.last() == Some(&b'_') {
+        buffer.pop();
+    }
+    if buffer.is_empty() || buffer.len() >= capacity {
+        unsafe { *output = 0 };
+        return false;
+    }
+    unsafe {
+        std::ptr::copy_nonoverlapping(buffer.as_ptr(), output, buffer.len());
+        *output.add(buffer.len()) = 0;
+    }
+    true
+}
+
 fn paths_bytes(mib: &Mib) -> Result<Vec<u8>, i32> {
     let snapshot = mib.provisioning_snapshot();
     let paths = snapshot.data_paths;
