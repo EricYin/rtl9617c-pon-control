@@ -205,19 +205,26 @@ size_t pon_oam_information(struct pon_oam_session *session, const struct pon_oam
 	} else if (session->extension_advertised && !session->extension_list_answered) {
 		/* Stock frame 008: when the OLT lists its CTC versions, the ONU
 		 * answers with its own list before the OLT selects one:
-		 * fe 1b OUI 01 00 then OUI+{01,13,20,21,30}.  Skipping this step
-		 * leaves the OLT's CTC negotiation unanswered and it drops the
-		 * LLID when its ~97 s negotiation retry gives up. */
-		static const uint8_t versions[] = {0x01, 0x13, 0x20, 0x21, 0x30};
+		 * fe 1b OUI 01 00 then OUI+{01,13,20,21,30}.  If the OLT only
+		 * offered extended 0xc1..0xc5 versions, include stock table B
+		 * so the OLT sees a common version to select. */
+		static const uint8_t std_versions[] = {0x01, 0x13, 0x20, 0x21, 0x30};
+		static const uint8_t ext_versions[] = {
+			0x01, 0x13, 0x20, 0x21, 0x30, 0xc1, 0xc2, 0xc3, 0xc4, 0xc5
+		};
+		const uint8_t *versions = session->extension_version > PON_OAM_CTC_EXT_VERSION_MAX
+			? ext_versions : std_versions;
+		size_t count = session->extension_version > PON_OAM_CTC_EXT_VERSION_MAX
+			? sizeof(ext_versions) : sizeof(std_versions);
 		size_t i;
 
 		output[offset++] = 0xfe;
-		output[offset++] = PON_OAM_CTC_EXT_TLV_LIST_BYTES;
+		output[offset++] = (uint8_t)(PON_OAM_CTC_EXT_TLV_ECHO_BYTES + count * 4);
 		memcpy(output + offset, session->extension_oui, 3);
 		output[offset + 3] = 1;
 		output[offset + 4] = 0;
 		offset += 5;
-		for (i = 0; i < sizeof(versions); i++) {
+		for (i = 0; i < count; i++) {
 			memcpy(output + offset, session->extension_oui, 3);
 			output[offset + 3] = versions[i];
 			offset += 4;
@@ -251,8 +258,9 @@ void pon_oam_information_sent(struct pon_oam_session *session, const uint8_t *fr
 static int receive_information(struct pon_oam_session *session, const uint8_t *input, size_t length)
 {
 	const uint8_t *local = NULL, *remote = NULL, *extension = NULL;
+	uint16_t peer_flags;
 	size_t offset;
-	bool echoed, revision_only;
+	bool was_stable, peer_stable, peer_restarted, header_changed, remote_mismatch;
 
 	for (offset = 18; offset < length;) {
 		uint8_t type = input[offset], size;
@@ -281,40 +289,70 @@ static int receive_information(struct pon_oam_session *session, const uint8_t *i
 	if (!local)
 		return -EPROTO;
 	session->last_information_ms = oam_ms();
-	/* A missing/mismatched Remote echo ends the established discovery session,
-	 * even when the peer's Local TLV has not changed. Require a new revision
-	 * echo before accepting authentication for the next session. */
-	echoed = remote && session->have_sent && !memcmp(remote, session->last_local, PON_OAM_INFO_VALUE_LEN);
-	/* OLTs may rewrite the vendor-specific tail of the Local TLV while the
-	 * discovery state stays stable, and may update only their revision
-	 * (bytes 1..2) after authentication while staying LOCAL_STABLE and
-	 * echoing our Local TLV.  Compare bytes 0..3 normally, and treat a
-	 * revision-only change under LOCAL_STABLE + Remote echo as an
-	 * in-session update rather than a discovery reset. */
-	revision_only = session->have_peer && echoed && (be16(input + 15) & LOCAL_STABLE) &&
-		local[0] == session->peer_local[0] && local[3] == session->peer_local[3];
-	if ((session->have_peer && memcmp(session->peer_local, local, 4) && !revision_only) ||
-	    (session->local_echoed && (!remote || !session->have_sent ||
-				     memcmp(remote, session->last_local, PON_OAM_INFO_VALUE_LEN))))
+	peer_flags = be16(input + 15);
+	was_stable = session->have_peer && (session->peer_flags & LOCAL_STABLE);
+	peer_stable = (peer_flags & LOCAL_STABLE) != 0;
+	peer_restarted = was_stable && !peer_stable;
+	/* During initial discovery (before peer reaches LOCAL_STABLE), IEEE 802.3ah
+	 * expects the peer to increment revision (bytes 1..2) and update state
+	 * (byte 3) as TLVs appear. Once LOCAL_STABLE, in-session revision updates,
+	 * vendor-tail rewrites, and keepalive Information PDUs omitting the Remote
+	 * TLV stay valid while the peer remains LOCAL_STABLE; only dropping
+	 * LOCAL_STABLE, changing OAM version (byte 0) or stable state (byte 3), or
+	 * echoing a mismatched Remote TLV resets the session. */
+	header_changed = session->have_peer &&
+		(local[0] != session->peer_local[0] ||
+		 (was_stable && local[3] != session->peer_local[3]));
+	remote_mismatch = remote && (!session->have_sent ||
+				     memcmp(remote, session->last_local, PON_OAM_INFO_VALUE_LEN));
+	if (peer_restarted || header_changed || (session->local_echoed && remote_mismatch))
 		pon_oam_reset(session);
 	memcpy(session->peer_local, local, PON_OAM_INFO_VALUE_LEN);
 	session->have_peer = true;
-	session->local_echoed = remote && session->have_sent && !memcmp(remote, session->last_local, PON_OAM_INFO_VALUE_LEN);
-	session->peer_flags = be16(input + 15);
-	if (extension && (extension[1] > PON_OAM_CTC_EXT_TLV_ECHO_BYTES || session->local_echoed)) {
-		unsigned int version = 0;
-		/* OLT advertisements contain any number of OUI/version tuples. */
-		for (offset = 7; offset + 4 <= extension[1]; offset += 4)
-			if (ctc_oui(extension + offset) && extension[offset + 3] <= PON_OAM_CTC_EXT_VERSION_MAX &&
-			    extension[offset + 3] > version)
-				version = extension[offset + 3];
-		if (extension[1] == PON_OAM_CTC_EXT_TLV_ECHO_BYTES)
-			version = extension[6];
+	if (remote)
+		session->local_echoed = session->have_sent &&
+			!memcmp(remote, session->last_local, PON_OAM_INFO_VALUE_LEN);
+	else if (!(was_stable && peer_stable && !header_changed))
+		session->local_echoed = false;
+	session->peer_flags = peer_flags;
+	if (extension) {
+		unsigned int version = 0, extended = 0;
+
+		if (extension[1] == PON_OAM_CTC_EXT_TLV_ECHO_BYTES) {
+			/* 7-byte CTC selection TLV: fe 07 <oui:3> <ext_support:1> <ver:1>.
+			 * Process even before local_echoed is established, and re-arm the
+			 * one-shot echo whenever the OLT sends a selection TLV so lost
+			 * echoes or OLTs repeating fe 07 always get answered while quiet
+			 * keepalives without 0xFE stay silent. */
+			if (extension[5] == 1 && extension[6]) {
+				version = extension[6];
+			} else if (extension[5] == 0) {
+				session->extension_selected = false;
+				session->extension_negotiated = false;
+			}
+		} else {
+			/* OLT advertisements contain any number of OUI/version tuples.
+			 * Prefer standard CTC versions (<= 0x30) when offered, falling
+			 * back to supported extended versions (0xc1..0xc5). */
+			for (offset = 7; offset + 4 <= extension[1]; offset += 4) {
+				uint8_t cand = extension[offset + 3];
+
+				if (!ctc_oui(extension + offset))
+					continue;
+				if (cand <= PON_OAM_CTC_EXT_VERSION_MAX && cand > version)
+					version = cand;
+				else if (ctc_version_supported(cand) && cand > extended)
+					extended = cand;
+			}
+			if (!version)
+				version = extended;
+		}
 		if (version) {
-			oam_dbg("CTC info ext size=%u version=%u selected=%u echoed=%u",
-				extension[1], version, extension[1] == 7, session->local_echoed);
+			oam_dbg("CTC info ext size=%u version=0x%02x selected=%u echoed=%u",
+				extension[1], version, extension[1] == PON_OAM_CTC_EXT_TLV_ECHO_BYTES,
+				session->local_echoed);
 			memcpy(session->extension_oui, extension + 2, 3);
-			session->extension_selected = extension[1] == 7;
+			session->extension_selected = extension[1] == PON_OAM_CTC_EXT_TLV_ECHO_BYTES;
 			session->extension_advertised = extension[1] > PON_OAM_CTC_EXT_TLV_ECHO_BYTES;
 			/* FUN_00417d9c/FUN_0041c29c establish an extension tuple,
 			 * not subscriber authorisation.  Keep the negotiation
@@ -323,11 +361,13 @@ static int receive_information(struct pon_oam_session *session, const uint8_t *i
 				extension[5] == 1 && ctc_version_supported(extension[6]);
 			/* A fresh OLT advertisement (size > 7) restarts the
 			 * negotiation, so the one-shot list/echo answers become
-			 * pending again.  This mirrors the stock transition from
-			 * state 3 back to state 1 when the TLV chain starts with
-			 * 0x01 at 0x41c5c0. */
+			 * pending again. A 7-byte selection TLV re-arms the
+			 * echo once for this incoming request. */
 			if (session->extension_advertised) {
 				session->extension_list_answered = false;
+				session->extension_echo_answered = false;
+				session->extension_quiet = false;
+			} else if (session->extension_selected) {
 				session->extension_echo_answered = false;
 				session->extension_quiet = false;
 			}
@@ -359,6 +399,8 @@ static void auth_accept(struct pon_oam_session *session, enum pon_oam_auth_sourc
 {
 	session->auth = PON_AUTH_ACCEPTED;
 	session->auth_failure = 0;
+	session->last_auth_failure = 0;
+	session->last_auth_failure_ms = 0;
 	session->auth_succeeded = true;
 	session->auth_source = source;
 	/* eponoamd FUN_00416460/0041649c stores CLOCK_BOOTTIME and exposes
@@ -419,12 +461,15 @@ static int receive_auth(struct pon_oam_session *session, const struct pon_oam_id
 		session->last_type5_code = PON_OAM_CTC_AUTH_REJECT;
 		session->last_type5_ms = oam_ms();
 		session->auth_failure = input[25];
+		session->last_auth_failure = input[25];
+		session->last_auth_failure_ms = session->last_type5_ms;
 		session->auth_results++;
 		session->auth_failures++;
 		return PON_OAM_HANDLED;
 	}
-	if (code != PON_OAM_CTC_AUTH_CHALLENGE ||
-	    (size != 1 && size != PON_OAM_CTC_AUTH_IMPLICIT_TYPE1))
+	/* Align with stock eponoamd: accept any bounded challenge body (>= 1 byte)
+	 * as well as the implicit 0x0101 form, taking auth_type from input[25]. */
+	if (code != PON_OAM_CTC_AUTH_CHALLENGE || size < 1)
 		return -EPROTO;
 	auth_type = size == PON_OAM_CTC_AUTH_IMPLICIT_TYPE1 ? PON_OAM_CTC_AUTH_TYPE_LOID : input[25];
 	/* Stock challenge handling sends a reply without overwriting the

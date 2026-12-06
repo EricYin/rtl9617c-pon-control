@@ -2,7 +2,7 @@ include $(TOPDIR)/rules.mk
 
 PKG_NAME:=rtl9617c-pon-control
 PKG_VERSION:=0.11.0
-PKG_RELEASE:=3
+PKG_RELEASE:=4
 PKG_LICENSE:=GPL-2.0-or-later
 
 include $(INCLUDE_DIR)/package.mk
@@ -38,7 +38,7 @@ define Build/Compile
 	$(TARGET_CC) $(TARGET_CPPFLAGS) $(TARGET_CFLAGS) $(PON_CFLAGS) \
 		-DPON_FIRMWARE_VERSION='"$(PKG_VERSION)"' \
 		$(PKG_BUILD_DIR)/pon-oamd.c $(PKG_BUILD_DIR)/pon-oam.c $(PKG_BUILD_DIR)/pon-backend.c \
-		$(PKG_BUILD_DIR)/pon-events.c \
+		$(PKG_BUILD_DIR)/pon-defaults.c $(PKG_BUILD_DIR)/pon-events.c \
 		$(TARGET_LDFLAGS) -luci -o $(PKG_BUILD_DIR)/pon-oamd
 	$(TARGET_CC) $(TARGET_CPPFLAGS) $(TARGET_CFLAGS) $(PON_CFLAGS) \
 		$(PKG_BUILD_DIR)/pon-identity.c $(PKG_BUILD_DIR)/pon-events.c \
@@ -47,7 +47,7 @@ define Build/Compile
 		$(PKG_BUILD_DIR)/pon-status.c $(PKG_BUILD_DIR)/pon-events.c $(TARGET_LDFLAGS) -o $(PKG_BUILD_DIR)/pon-status
 	$(TARGET_CC) $(TARGET_CPPFLAGS) $(TARGET_CFLAGS) $(PON_CFLAGS) \
 		-DPON_FIRMWARE_VERSION='"$(PKG_VERSION)"' \
-		$(PKG_BUILD_DIR)/pon-omcid.c $(PKG_BUILD_DIR)/pon-events.c \
+		$(PKG_BUILD_DIR)/pon-omcid.c $(PKG_BUILD_DIR)/pon-defaults.c $(PKG_BUILD_DIR)/pon-events.c \
 		$(PKG_BUILD_DIR)/omci/target/$(RTL9617C_RUST_TARGET)/release/librtl9617c_omci.a \
 		$(TARGET_LDFLAGS) -luci -lgcc_s -lpthread -lm -ldl -o $(PKG_BUILD_DIR)/pon-omcid
 endef

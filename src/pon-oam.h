@@ -38,6 +38,7 @@ extern bool pon_oam_debug;
 #define PON_OAM_CTC_AUTH_REPLY_BYTES 63
 #define PON_OAM_CTC_EXT_TLV_ECHO_BYTES 7
 #define PON_OAM_CTC_EXT_TLV_LIST_BYTES 27
+#define PON_OAM_CTC_EXT_TLV_EXT_LIST_BYTES 47
 #define PON_OAM_CTC_EXT_VERSION_DEFAULT 0x30
 #define PON_OAM_CTC_EXT_VERSION_MAX 0x30
 
@@ -135,6 +136,10 @@ struct pon_oam_session {
 	uint8_t key_index;
 	enum pon_oam_auth auth;
 	uint8_t auth_failure;
+	/* Last non-zero CTC rejection reason, preserved across pon_oam_reset()
+	 * so an immediate OLT MPCP deregister after reject remains observable. */
+	uint8_t last_auth_failure;
+	uint64_t last_auth_failure_ms;
 	unsigned int generation;
 	unsigned int rx_frames;
 	unsigned int tx_frames;

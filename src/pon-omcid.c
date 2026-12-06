@@ -20,6 +20,7 @@
 #include <time.h>
 #include <unistd.h>
 #include "pon-config.h"
+#include "pon-defaults.h"
 #include "pon-events.h"
 #include "pon-omci.h"
 
@@ -307,17 +308,22 @@ static void publish_status_json(const struct omci_agent *agent,
 static int load_identity(struct omci_identity *identity)
 {
 	struct pon_config config = {};
+	struct pon_identity_defaults defaults = {};
 	FILE *serial;
 	unsigned int i;
 	int result = pon_config_load(&config, "/etc/config");
 
 	if (result) goto out;
+	pon_load_identity_defaults(PON_DEFAULT_SYSFS_DIR, PON_DEFAULT_BOARD_PATH,
+				   PON_FIRMWARE_VERSION, &defaults);
 	const char *version = pon_config_option(&config, "omcc_version");
 	const char *disable_security = pon_config_option(&config, "disable_enhanced_security");
-	identity->omcc_version = 0xb0;
+	identity->omcc_version = defaults.omcc_version;
 	if (version && version[0]) {
-		if (!strcmp(version, "0x86")) identity->omcc_version = 0x86;
-		else if (strcmp(version, "0xb0")) { result = -EINVAL; goto out; }
+		if (!pon_parse_omcc_version(version, &identity->omcc_version)) {
+			result = -EINVAL;
+			goto out;
+		}
 	}
 	if (disable_security && disable_security[0] && strcmp(disable_security, "0") && strcmp(disable_security, "1")) {
 		result = -EINVAL; goto out;
@@ -328,9 +334,9 @@ static int load_identity(struct omci_identity *identity)
 	for (i = 0; i < 8; i++)
 		if (fscanf(serial, "%2hhx", &identity->serial[i]) != 1) { result = -EINVAL; break; }
 	fclose(serial);
-	identity_field(&config, "equipment_id", "", identity->equipment, sizeof(identity->equipment));
-	identity_field(&config, "hardware_version", "RTL9617C", identity->hardware, sizeof(identity->hardware));
-	identity_field(&config, "software_version", PON_FIRMWARE_VERSION, identity->software, sizeof(identity->software));
+	identity_field(&config, "equipment_id", defaults.equipment_id, identity->equipment, sizeof(identity->equipment));
+	identity_field(&config, "hardware_version", defaults.hardware_version, identity->hardware, sizeof(identity->hardware));
+	identity_field(&config, "software_version", defaults.software_version, identity->software, sizeof(identity->software));
 	identity_field(&config, "loid", "", identity->loid, sizeof(identity->loid));
 	identity_field(&config, "loid_password", "", identity->password, sizeof(identity->password));
 	identity_field(&config, "operator_id", "CTC", identity->operator_id, sizeof(identity->operator_id));

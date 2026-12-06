@@ -25,23 +25,32 @@ static void put32(uint8_t *value, uint32_t number)
 	memcpy(value, &number, sizeof(number));
 }
 
-static int port_number(const struct pon_oam_request *request)
+static bool port_object_index(const struct pon_oam_request *request, unsigned int *port)
 {
 	const uint8_t *object = request->object;
-	unsigned int port;
 
 	if (!object || object[1] || object[2] != 1)
-		return -EINVAL;
+		return false;
 	if (request->object_size == 5) {
-		port = object[4];
-	} else if (request->object_size == 8 && object[4] == 1 && !object[5]) {
-		port = (unsigned int)object[6] << 8 | object[7];
-	} else {
-		return -EINVAL;
+		*port = object[4];
+		return true;
 	}
+	if (request->object_size == 8 && object[4] == 1 && !object[5]) {
+		*port = (unsigned int)object[6] << 8 | object[7];
+		return true;
+	}
+	return false;
+}
+
+static int port_number(const struct pon_oam_request *request)
+{
+	unsigned int port;
+
+	if (!port_object_index(request, &port))
+		return -EINVAL;
 	/* CTC numbers jacks left-to-right; native lan1..4 run right-to-left.
 	 * NI hardware numbering is handled by the driver, not these netdev IDs. */
-	return port >= 1 && port <= 4 ? 4 - (int)port : -EINVAL;
+	return port >= 1 && port <= PON_BACKEND_VLAN_PORTS ? PON_BACKEND_VLAN_PORTS - (int)port : -EINVAL;
 }
 
 static int port_ioctl(unsigned int port, unsigned long operation, struct ifreq *request)
@@ -358,6 +367,68 @@ static int holdover_set(struct pon_backend *backend, const uint8_t *value, size_
 	return ret;
 }
 
+static int vlan_get(struct pon_backend *backend, const struct pon_oam_request *request,
+	uint8_t *value, size_t capacity)
+{
+	unsigned int raw_port;
+	int port;
+
+	if (!port_object_index(request, &raw_port))
+		return -EOPNOTSUPP;
+	if (capacity < 1)
+		return -EMSGSIZE;
+	port = port_number(request);
+	if (backend && backend->vlan_epoch == backend->epoch &&
+	    port >= 0 && backend->vlan_len[port] > 0) {
+		if (backend->vlan_len[port] > capacity)
+			return -EMSGSIZE;
+		memcpy(value, backend->vlan[port], backend->vlan_len[port]);
+		return (int)backend->vlan_len[port];
+	}
+	/* Report CTC transparent mode (0x00) by default before any OLT SET. */
+	value[0] = 0;
+	return 1;
+}
+
+static uint8_t vlan_set(struct pon_backend *backend, const struct pon_oam_request *request,
+	const uint8_t *value, size_t size)
+{
+	unsigned int raw_port, i;
+	int port;
+
+	/* CTC VLAN configuration arrives after the Linux PPPoE/VLAN netdev
+	 * is already provisioned. Validate, cache per-port for read-back,
+	 * and acknowledge the OLT rule. */
+	if (!size || value[0] > 4)
+		return 0x86;
+	if (!backend)
+		return 0x80;
+	if (backend->vlan_epoch != backend->epoch) {
+		memset(backend->vlan_len, 0, sizeof(backend->vlan_len));
+		backend->vlan_epoch = backend->epoch;
+	}
+	port = port_number(request);
+	if (port >= 0) {
+		if (size <= PON_BACKEND_VLAN_MAX_BYTES) {
+			memcpy(backend->vlan[port], value, size);
+			backend->vlan_len[port] = size;
+		} else {
+			backend->vlan_len[port] = 0;
+		}
+	} else if (port_object_index(request, &raw_port) &&
+		   (raw_port == 0xff || raw_port == 0xffff)) {
+		for (i = 0; i < PON_BACKEND_VLAN_PORTS; i++) {
+			if (size <= PON_BACKEND_VLAN_MAX_BYTES) {
+				memcpy(backend->vlan[i], value, size);
+				backend->vlan_len[i] = size;
+			} else {
+				backend->vlan_len[i] = 0;
+			}
+		}
+	}
+	return 0x80;
+}
+
 static int parameter_get(void *context, const struct pon_oam_request *request,
 	uint8_t *value, size_t capacity)
 {
@@ -374,6 +445,8 @@ static int parameter_get(void *context, const struct pon_oam_request *request,
 		return transceiver_get(backend, value);
 	if (branch == 0xc7 && (leaf == 4 || leaf == 7 || leaf == 0xc))
 		return capabilities_get(backend, leaf, value);
+	if (branch == 0xc7 && leaf == 0x21)
+		return vlan_get(backend, request, value, capacity);
 	if ((branch == 7 && (leaf == 0x25 || leaf == 0x4f || leaf == 0x52 || leaf == 0x53)) ||
 	    (branch == 0xc7 && (leaf == 0x11 || leaf == 0x12 || leaf == 0x1e)))
 		return port_get(request, value);
@@ -409,13 +482,8 @@ static uint8_t parameter_set(void *context, const struct pon_oam_request *reques
 		backend->management_error = ret;
 		return !ret ? 0x80 : ret == -EINVAL ? 0x86 : 0x87;
 	}
-	if (branch == 0xc7 && leaf == 0x21) {
-		/* CTC VLAN configuration arrives after the Linux PPPoE/VLAN netdev
-		 * is already provisioned. Validate and acknowledge the OLT rule. */
-		if (!size || value[0] > 4)
-			return 0x86;
-		return 0x80;
-	}
+	if (branch == 0xc7 && leaf == 0x21)
+		return vlan_set(backend, request, value, size);
 	if (branch == 0xc7 && (leaf == 0x41 || leaf == 0x42 || leaf == 0x43 || leaf == 0x45))
 		return 0x80; /* Multicast VLAN/switch rules are accepted by the HGU. */
 	if (branch == 0xc7 && (leaf == 0x12 || leaf == 0x13 || leaf == 0x16) && size == 1)

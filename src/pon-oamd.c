@@ -26,6 +26,7 @@
 #include "pon-oam.h"
 #include "pon-backend.h"
 #include "pon-config.h"
+#include "pon-defaults.h"
 #include "pon-events.h"
 
 #ifndef PON_FIRMWARE_VERSION
@@ -68,6 +69,20 @@ static const char *auth_name(enum pon_oam_auth auth)
 	return auth <= PON_AUTH_REJECTED ? names[auth] : "unknown";
 }
 
+static const char *auth_mode_name(const struct pon_oam_session *session, bool loid_configured)
+{
+	/* Explicit type-5 verdict proves OLT-enforced LOID authentication. */
+	if (session->auth_result_seen)
+		return "loid";
+	/* Three CTC SET attributes without type-5 verdict is MAC-mode provisioning. */
+	if (session->auth_source == PON_AUTH_SOURCE_CTC_SET_PROGRESS)
+		return "mac";
+	/* Pending challenge or configured LOID awaits a LOID verdict. */
+	if (session->auth == PON_AUTH_CHALLENGE || loid_configured)
+		return "loid";
+	return "none";
+}
+
 static const char *discovery_name(const struct pon_oam_session *session)
 {
 	if (!session->have_peer)
@@ -101,22 +116,33 @@ static uint64_t boot_ms(void)
 	return (uint64_t)time.tv_sec * 1000 + time.tv_nsec / 1000000;
 }
 
-static int option_copy(struct pon_config *config,
-		       const char *key, uint8_t *destination, size_t capacity)
+static int option_copy_default(struct pon_config *config,
+			       const char *key, const char *fallback,
+			       uint8_t *destination, size_t capacity)
 {
 	const char *value = pon_config_option(config, key);
 
-	if (!value)
+	if (value && value[0]) {
+		size_t len = strlen(value);
+
+		if (len > capacity)
+			return -E2BIG;
+		memcpy(destination, value, len);
 		return 0;
-	if (strlen(value) > capacity)
-		return -E2BIG;
-	memcpy(destination, value, strlen(value));
+	}
+	if (fallback && fallback[0]) {
+		size_t len = strnlen(fallback, capacity);
+
+		memcpy(destination, fallback, len);
+	}
 	return 0;
 }
 
-static int identity_load(const char *directory, struct pon_oam_identity *identity)
+static int identity_load(const char *directory, const char *sysfs_dir,
+			 struct pon_oam_identity *identity)
 {
 	struct pon_config config = {};
+	struct pon_identity_defaults defaults = {};
 	int ret = pon_config_load(&config, directory);
 	unsigned int major, minor, patch;
 
@@ -130,14 +156,16 @@ static int identity_load(const char *directory, struct pon_oam_identity *identit
 	identity->firmware[0] = major;
 	identity->firmware[1] = minor;
 	identity->firmware[2] = patch;
-#define COPY_OPTION(key, member) do { ret = option_copy(&config, key, identity->member, sizeof(identity->member)); if (ret) goto done; } while (0)
-	COPY_OPTION("loid", loid);
-	COPY_OPTION("loid_password", password);
-	COPY_OPTION("vendor_id", vendor);
-	COPY_OPTION("oam_model", model);
-	COPY_OPTION("equipment_id", equipment);
-	COPY_OPTION("hardware_version", hardware);
-	COPY_OPTION("software_version", software);
+	pon_load_identity_defaults(sysfs_dir, PON_DEFAULT_BOARD_PATH,
+				   PON_FIRMWARE_VERSION, &defaults);
+#define COPY_OPTION(key, member, def) do { ret = option_copy_default(&config, key, def, identity->member, sizeof(identity->member)); if (ret) goto done; } while (0)
+	COPY_OPTION("loid", loid, NULL);
+	COPY_OPTION("loid_password", password, NULL);
+	COPY_OPTION("vendor_id", vendor, defaults.vendor_id);
+	COPY_OPTION("oam_model", model, defaults.oam_model);
+	COPY_OPTION("equipment_id", equipment, defaults.equipment_id);
+	COPY_OPTION("hardware_version", hardware, defaults.hardware_version);
+	COPY_OPTION("software_version", software, defaults.software_version);
 #undef COPY_OPTION
 	identity->loid_configured = identity->loid[0] != 0;
 done:
@@ -351,7 +379,8 @@ static int publish_status(const char *path, const struct pon_oam_session *sessio
 		"\"extension_selected\":%s,\"extension_list_answered\":%s,"
 		"\"extension_echo_answered\":%s,\"extension_quiet\":%s,"
 		"\"extension_negotiated\":%s,\"loid_configured\":%s,"
-		"\"auth_state\":\"%s\",\"auth_failure\":%u,\"auth_challenges\":%u,"
+		"\"auth_state\":\"%s\",\"auth_failure\":%u,\"last_auth_failure\":%u,"
+		"\"last_auth_failure_ms\":%llu,\"auth_challenges\":%u,"
 		"\"auth_results\":%u,\"auth_successes\":%u,\"auth_failures\":%u,"
 		"\"last_auth_result_ms\":%llu,\"auth_succeeded\":%s,\"auth_success_ms\":%llu,"
 		"\"auth_source\":\"%s\",\"auth_mode\":\"%s\",\"auth_set_attributes\":%u,\"auth_result_seen\":%s,"
@@ -370,13 +399,13 @@ static int publish_status(const char *path, const struct pon_oam_session *sessio
 		session->extension_quiet ? "true" : "false",
 		session->extension_negotiated ? "true" : "false",
 		loid_configured ? "true" : "false", auth_name(session->auth),
-		session->auth_failure, session->auth_challenges, session->auth_results,
+		session->auth_failure, session->last_auth_failure,
+		(unsigned long long)session->last_auth_failure_ms,
+		session->auth_challenges, session->auth_results,
 		session->auth_successes, session->auth_failures, (unsigned long long)auth_result_ms,
 		session->auth_succeeded ? "true" : "false",
 		(unsigned long long)session->auth_success_ms, auth_sources[session->auth_source],
-		/* Stock FUN_00416560 + CLI case 0x22: pending/progress flag 0/3
-		 * is MAC mode; the explicit-result flag 1 is LOID mode. */
-		session->auth_result_seen ? "loid" : "mac",
+		auth_mode_name(session, loid_configured),
 		session->auth_set_attributes, session->auth_result_seen ? "true" : "false",
 		(unsigned long long)duration_ms, (unsigned long long)(duration_ms / 1000),
 		session->last_type5_code,
@@ -446,7 +475,7 @@ int main(int argc, char **argv)
 	if (pon_backend_init(&backend, mpcp))
 		return 2;
 	backend.llid = llid;
-	ret = identity_load(configuration, &identity);
+	ret = identity_load(configuration, backend.device, &identity);
 	if (ret) {
 		fprintf(stderr, "PON identity configuration failed: %s\n", strerror(-ret));
 		return 1;
@@ -625,8 +654,15 @@ int main(int argc, char **argv)
 					 (unsigned int)session.extension_version);
 				pon_event_append(mode, "ctc_echo_answered", detail);
 			}
-			if (auth_before != session.auth)
-				pon_event_append(mode, "auth_state", auth_name(session.auth));
+			if (auth_before != session.auth) {
+				if (session.auth == PON_AUTH_REJECTED) {
+					snprintf(detail, sizeof(detail), "rejected failure=0x%02x",
+						 (unsigned int)session.auth_failure);
+					pon_event_append(mode, "auth_state", detail);
+				} else {
+					pon_event_append(mode, "auth_state", auth_name(session.auth));
+				}
+			}
 			if (!provisioning_before && session.provisioning_seen)
 				pon_event_append(mode, "provisioning_seen", "CTC GET/SET");
 			if (ret > PON_OAM_HANDLED) {

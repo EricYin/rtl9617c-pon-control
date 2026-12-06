@@ -280,6 +280,7 @@ static void test_duration_and_reset(void)
 
 	assert(send_result(&session, PON_OAM_CTC_AUTH_REJECT, 1, 1) == PON_OAM_HANDLED);
 	assert(!session.auth_succeeded);
+	assert(session.auth_failure == 2 && session.last_auth_failure == 2 && session.last_auth_failure_ms > 0);
 	assert(session.auth_success_ms == 0 && session.auth_success_boot_ms == 0);
 	assert(pon_oam_auth_duration_ms(&session, 10000) == 0);
 	pon_oam_reset(&session);
@@ -287,7 +288,11 @@ static void test_duration_and_reset(void)
 	assert(session.auth_source == PON_AUTH_SOURCE_NONE);
 	assert(!session.auth_result_seen && session.auth_set_attributes == 0);
 	assert(!session.auth_succeeded && session.auth_failure == 0);
+	/* Sticky rejection telemetry survives MPCP deregister/reset until auth succeeds. */
+	assert(session.last_auth_failure == 2 && session.last_auth_failure_ms > 0);
 	assert(session.auth_success_ms == 0 && session.auth_success_boot_ms == 0);
+	assert(send_result(&session, PON_OAM_CTC_AUTH_ACCEPT, 0, 0) == PON_OAM_HANDLED);
+	assert(session.last_auth_failure == 0 && session.last_auth_failure_ms == 0);
 }
 
 static void test_flags_regression_not_reintroduced(void)
@@ -370,6 +375,30 @@ static void test_loid_challenge_and_non_loid_nak(void)
 	assert(!memcmp(output + 18, expected_nak, sizeof(expected_nak)));
 	for (i = 27; i < 60; i++)
 		assert(output[i] == 0);
+
+	/* Stock eponoamd accepts any bounded challenge body (>= 1 byte), including
+	 * multi-byte LOID challenges and non-LOID challenges carrying a nonce. */
+	input[23] = 0;
+	input[24] = 2;
+	input[25] = PON_OAM_CTC_AUTH_TYPE_LOID;
+	input[26] = 0xaa;
+	assert(pon_oam_receive(&session, &loid_id, input, 60, output) == 63);
+	assert(!memcmp(output + 40, "0012345678", 10));
+
+	input[23] = 0;
+	input[24] = 17;
+	input[25] = 3;
+	memset(input + 26, 0x55, 16);
+	assert(pon_oam_receive(&session, &loid_id, input, 60, output) == 60);
+	assert(!memcmp(output + 18, expected_nak, sizeof(expected_nak)));
+
+	/* Zero-length or truncated challenge is still rejected cleanly. */
+	input[23] = 0;
+	input[24] = 0;
+	assert(pon_oam_receive(&session, &loid_id, input, 60, output) < 0);
+	input[23] = 0;
+	input[24] = 10;
+	assert(pon_oam_receive(&session, &loid_id, input, 30, output) < 0);
 }
 
 static void test_post_auth_revision_and_vendor_tail_updates(void)
@@ -422,12 +451,142 @@ static void test_post_auth_revision_and_vendor_tail_updates(void)
 	assert(session.generation == generation);
 	assert(session.local_echoed && session.auth == PON_AUTH_ACCEPTED && session.auth_succeeded);
 
-	/* Dropping LOCAL_STABLE while changing revision must reset the session. */
+	/* Keepalive Information PDU omitting Remote TLV under LOCAL_STABLE
+	 * preserves discovery and authentication state. */
+	peer[34] = 0;
+	peer[35] = 0;
+	assert(pon_oam_receive(&session, &identity, peer, 60, output) == PON_OAM_HANDLED);
+	assert(session.generation == generation);
+	assert(session.local_echoed && pon_oam_discovery_complete(&session));
+	assert(session.auth == PON_AUTH_ACCEPTED && session.auth_succeeded);
+
+	/* Restore Remote TLV, then verify mismatched Remote TLV resets session. */
+	peer[34] = 2;
+	peer[35] = 16;
+	memcpy(peer + 36, local_info + 20, 14);
+	peer[43] ^= 0xff;
+	assert(pon_oam_receive(&session, &identity, peer, 60, output) == PON_OAM_HANDLED);
+	assert(session.generation == generation + 1);
+	assert(!session.local_echoed && session.auth == PON_AUTH_WAITING);
+
+	/* Re-establish, then verify dropping LOCAL_STABLE while changing revision resets. */
+	reset_session(&session);
+	len = pon_oam_information(&session, &identity, local_info);
+	assert(len >= 60);
+	pon_oam_information_sent(&session, local_info);
+	peer[16] = 0x50;
+	peer[21] = 0;
+	peer[22] = 1;
+	peer[34] = 2;
+	peer[35] = 16;
+	memcpy(peer + 36, local_info + 20, 14);
+	assert(pon_oam_receive(&session, &identity, peer, 60, output) == PON_OAM_HANDLED);
+	assert(send_result(&session, PON_OAM_CTC_AUTH_ACCEPT, 0, 0) == PON_OAM_HANDLED);
+	generation = session.generation;
 	peer[16] = 0x08;
 	peer[22] = 2;
 	assert(pon_oam_receive(&session, &identity, peer, 60, output) == PON_OAM_HANDLED);
 	assert(session.generation == generation + 1);
 	assert(session.auth == PON_AUTH_WAITING && !session.auth_succeeded);
+}
+
+static void init_info_frame(uint8_t *peer, uint16_t flags, const uint8_t peer_local[14])
+{
+	memset(peer, 0, PON_OAM_FRAME_MAX);
+	memcpy(peer, "\x01\x80\xc2\0\0\x02", 6);
+	memcpy(peer + 6, "\x00\x13\x25\0\0\0", 6);
+	peer[12] = 0x88;
+	peer[13] = 9;
+	peer[14] = 3;
+	peer[15] = (uint8_t)(flags >> 8);
+	peer[16] = (uint8_t)flags;
+	peer[17] = 0;
+	peer[18] = 1;
+	peer[19] = 16;
+	memcpy(peer + 20, peer_local, 14);
+}
+
+static void test_initial_eval_revision_and_ctc_extensions(void)
+{
+	struct pon_oam_session session;
+	uint8_t local_info[PON_OAM_FRAME_MAX], peer[PON_OAM_FRAME_MAX], output[PON_OAM_FRAME_MAX];
+	uint8_t peer_local[14] = {1, 0, 0, 2, 0x0f, 5, 0xee, 0, 0x11, 0x22, 0x33, 0x44, 0x55, 0};
+	unsigned int generation;
+	size_t len;
+
+	/* 1) Initial LOCAL_EVAL discovery advancing revision + state + adding Remote TLV
+	 *    must NOT reset have_sent or lose local_echoed. */
+	reset_session(&session);
+	generation = session.generation;
+	init_info_frame(peer, 0x0008, peer_local);
+	assert(pon_oam_receive(&session, &identity, peer, 60, output) == PON_OAM_HANDLED);
+	assert(session.generation == generation && session.have_peer && !session.local_echoed);
+
+	len = pon_oam_information(&session, &identity, local_info);
+	assert(len >= 60);
+	pon_oam_information_sent(&session, local_info);
+
+	peer_local[2] = 1; /* revision 0 -> 1 */
+	peer_local[3] = 0; /* state 2 -> 0 */
+	init_info_frame(peer, 0x0028, peer_local);
+	peer[34] = 2;
+	peer[35] = 16;
+	memcpy(peer + 36, local_info + 20, 14);
+	assert(pon_oam_receive(&session, &identity, peer, 60, output) == PON_OAM_HANDLED);
+	assert(session.generation == generation);
+	assert(session.have_sent && session.local_echoed);
+
+	/* 2) Direct 7-byte CTC selection before local_echoed is accepted, answered once,
+	 *    stays silent on plain keepalives, and re-answers if OLT sends fe 07 again. */
+	reset_session(&session);
+	init_info_frame(peer, 0x0008, peer_local);
+	memcpy(peer + 34, "\xfe\x07\x11\x11\x11\x01\x30", 7);
+	assert(pon_oam_receive(&session, &identity, peer, 60, output) == PON_OAM_HANDLED);
+	assert(!session.local_echoed);
+	assert(session.extension_selected && session.extension_negotiated);
+	assert(session.extension_version == 0x30 && !session.extension_echo_answered);
+
+	len = pon_oam_information(&session, &identity, local_info);
+	assert(len >= 60);
+	assert(!memcmp(local_info + 50, "\xfe\x07\x11\x11\x11\x01\x30", 7));
+	pon_oam_information_sent(&session, local_info);
+	assert(session.extension_echo_answered && session.extension_quiet);
+
+	/* Plain keepalive without 0xFE keeps our periodic Information frame quiet. */
+	len = pon_oam_information(&session, &identity, local_info);
+	assert(len == 60 && local_info[50] == 0);
+
+	/* OLT repeating fe 07 (e.g. lost echo or per-frame echo OLT) re-arms one echo. */
+	init_info_frame(peer, 0x0050, peer_local);
+	peer[34] = 2;
+	peer[35] = 16;
+	memcpy(peer + 36, local_info + 20, 14);
+	memcpy(peer + 50, "\xfe\x07\x11\x11\x11\x01\x30", 7);
+	assert(pon_oam_receive(&session, &identity, peer, 60, output) == PON_OAM_HANDLED);
+	assert(session.extension_selected && !session.extension_echo_answered);
+	len = pon_oam_information(&session, &identity, local_info);
+	assert(len >= 60 && !memcmp(local_info + 50, "\xfe\x07\x11\x11\x11\x01\x30", 7));
+	pon_oam_information_sent(&session, local_info);
+	assert(session.extension_echo_answered && session.extension_quiet);
+
+	/* 3) OLT capability list with only 0xc1..0xc5 is accepted and answered with table B. */
+	reset_session(&session);
+	init_info_frame(peer, 0x0008, peer_local);
+	memcpy(peer + 34, "\xfe\x0f\x11\x11\x11\x01\x00\x11\x11\x11\xc1\x11\x11\x11\xc3", 15);
+	assert(pon_oam_receive(&session, &identity, peer, 60, output) == PON_OAM_HANDLED);
+	assert(session.extension_advertised && session.extension_version == 0xc3);
+	len = pon_oam_information(&session, &identity, local_info);
+	assert(len >= 99 && local_info[50] == 0xfe && local_info[51] == PON_OAM_CTC_EXT_TLV_EXT_LIST_BYTES);
+	assert(local_info[50 + 7 + 7 * 4 + 3] == 0xc3);
+
+	/* 4) Mixed list (standard 0x30 + 0xc1) prefers 0x30 and keeps stock 27-byte list. */
+	reset_session(&session);
+	init_info_frame(peer, 0x0008, peer_local);
+	memcpy(peer + 34, "\xfe\x0f\x11\x11\x11\x01\x00\x11\x11\x11\x30\x11\x11\x11\xc1", 15);
+	assert(pon_oam_receive(&session, &identity, peer, 60, output) == PON_OAM_HANDLED);
+	assert(session.extension_advertised && session.extension_version == 0x30);
+	len = pon_oam_information(&session, &identity, local_info);
+	assert(len >= 79 && local_info[50] == 0xfe && local_info[51] == PON_OAM_CTC_EXT_TLV_LIST_BYTES);
 }
 
 int main(void)
@@ -441,6 +600,7 @@ int main(void)
 	test_flags_regression_not_reintroduced();
 	test_loid_challenge_and_non_loid_nak();
 	test_post_auth_revision_and_vendor_tail_updates();
-	puts("PASS: OEM SET progress/result gates, bounded auth, challenge persistence, duration/reset, flags, LOID/NAK, post-auth revision");
+	test_initial_eval_revision_and_ctc_extensions();
+	puts("PASS: OEM SET progress/result gates, bounded auth, challenge persistence, duration/reset, flags, LOID/NAK, post-auth revision, eval/keepalive/ext-TLV");
 	return 0;
 }
