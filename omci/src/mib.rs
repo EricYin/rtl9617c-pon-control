@@ -124,12 +124,16 @@ fn entity_from_definition(class_id: u16, payload: Option<&[u8]>) -> Option<Manag
             AttributeKind::Table { .. } => Vec::new(),
             AttributeKind::Scalar { length } => {
                 let configured = match (payload, attribute.create) {
-                    (Some(payload), CreateSource::Required { offset }) => {
-                        Some(payload.get(offset..offset + length)?.to_vec())
-                    }
-                    (Some(payload), CreateSource::Optional { offset }) => {
-                        payload.get(offset..offset + length).map(ToOwned::to_owned)
-                    }
+                    (Some(payload), CreateSource::Required { offset }) => Some(
+                        offset
+                            .checked_add(length)
+                            .and_then(|end| payload.get(offset..end))?
+                            .to_vec(),
+                    ),
+                    (Some(payload), CreateSource::Optional { offset }) => offset
+                        .checked_add(length)
+                        .and_then(|end| payload.get(offset..end))
+                        .map(ToOwned::to_owned),
                     _ => None,
                 };
                 configured.unwrap_or_else(|| {
@@ -508,10 +512,16 @@ impl Mib {
             return Response::new(request, RESULT_PARAMETER_ERROR);
         };
         if request.class_id == CLASS_EXTENDED_VLAN_TAGGING {
-            if !matches!(entity.attributes[&1].value[0], 0..=7 | 9..=12) {
+            let Some(&assoc_type) = entity.attributes.get(&1).and_then(|attr| attr.value.first())
+            else {
+                return Response::new(request, RESULT_PROCESSING_ERROR);
+            };
+            if !matches!(assoc_type, 0..=7 | 9..=12) {
                 return Response::new(request, RESULT_PARAMETER_ERROR);
             }
-            let table = entity.attributes.get_mut(&6).unwrap();
+            let Some(table) = entity.attributes.get_mut(&6) else {
+                return Response::new(request, RESULT_PROCESSING_ERROR);
+            };
             for (outer, inner) in [(0xf8000000u32, 0xf8000000u32),
                                    (0xf8000000, 0xe8000000), (0xe8000000, 0xe8000000)] {
                 let mut row = Vec::with_capacity(16);
@@ -521,8 +531,17 @@ impl Mib {
                 table.table_rows.insert(row[..8].to_vec(), row);
             }
         }
-        if request.class_id == CLASS_IEEE_8021P_MAPPER && entity.attributes[&10].value[0] > 1 {
-            return Response::new(request, RESULT_PARAMETER_ERROR);
+        if request.class_id == CLASS_IEEE_8021P_MAPPER {
+            let Some(&unmarked_mode) = entity
+                .attributes
+                .get(&10)
+                .and_then(|attr| attr.value.first())
+            else {
+                return Response::new(request, RESULT_PROCESSING_ERROR);
+            };
+            if unmarked_mode > 1 {
+                return Response::new(request, RESULT_PARAMETER_ERROR);
+            }
         }
         if let Some(existing) = self.entities.get(&(request.class_id, request.entity_id)) {
             /* Repeated Create requests recover a lost response; identical content reuses the instance and MIB Data Sync value. */
@@ -590,17 +609,20 @@ impl Mib {
             return Response::new(request, RESULT_PARAMETER_ERROR);
         };
         let capacity = request.get_next_value_capacity();
-        let start = sequence * capacity;
-        if start >= snapshot.bytes.len() && !snapshot.bytes.is_empty() {
+        let Some(start) = sequence.checked_mul(capacity) else {
+            return Response::new(request, RESULT_PARAMETER_ERROR);
+        };
+        if (snapshot.bytes.is_empty() && sequence != 0)
+            || (!snapshot.bytes.is_empty() && start >= snapshot.bytes.len())
+        {
             return Response::new(request, RESULT_PARAMETER_ERROR);
         }
-        let end = (start + capacity).min(snapshot.bytes.len());
-        Response::get_next_success(
-            request,
-            snapshot.attribute_mask,
-            &snapshot.bytes[start..end],
-        )
-        .expect("table chunk is bounded by baseline capacity")
+        let end = start.saturating_add(capacity).min(snapshot.bytes.len());
+        let Some(chunk) = snapshot.bytes.get(start..end) else {
+            return Response::new(request, RESULT_PARAMETER_ERROR);
+        };
+        Response::get_next_success(request, snapshot.attribute_mask, chunk)
+            .unwrap_or_else(|_| Response::new(request, RESULT_PARAMETER_ERROR))
     }
 
     fn handle_mib_upload(&mut self, request: &Request<'_>) -> Response {
@@ -610,7 +632,10 @@ impl Mib {
         if self.rebuild_upload_snapshot().is_err() {
             return Response::new(request, RESULT_PROCESSING_ERROR);
         }
-        Response::mib_upload(request, self.upload_snapshot.len() as u16)
+        let Ok(count) = u16::try_from(self.upload_snapshot.len()) else {
+            return Response::new(request, RESULT_PROCESSING_ERROR);
+        };
+        Response::mib_upload(request, count)
     }
 
     fn handle_get_all_alarms(&self, request: &Request<'_>) -> Response {
@@ -628,7 +653,7 @@ impl Mib {
         let sequence = request.attribute_mask as usize;
         let Some(record) = self.upload_snapshot.get(sequence) else {
             return Response::mib_upload_next(request, 0, 0, 0, &[])
-                .expect("empty upload record always fits");
+                .unwrap_or_else(|_| Response::new(request, RESULT_PROCESSING_ERROR));
         };
         Response::mib_upload_next(
             request,
@@ -637,7 +662,7 @@ impl Mib {
             record.attribute_mask,
             &record.values,
         )
-        .expect("upload records are split to baseline capacity")
+        .unwrap_or_else(|_| Response::new(request, RESULT_PROCESSING_ERROR))
     }
 
     fn rebuild_upload_snapshot(&mut self) -> Result<(), ()> {
@@ -698,7 +723,9 @@ impl Mib {
         let mut values = Vec::new();
         let mut table = None;
         for index in 1..=16 {
-            let bit = attribute_bit(index).expect("1..=16 always has an attribute bit");
+            let Some(bit) = attribute_bit(index) else {
+                continue;
+            };
             if request.attribute_mask & bit == 0 {
                 continue;
             }
@@ -767,7 +794,9 @@ impl Mib {
         let mut cursor = 0usize;
         let mut updates = Vec::<(u8, Vec<u8>, bool)>::new();
         for index in 1..=16 {
-            let bit = attribute_bit(index).expect("1..=16 always has an attribute bit");
+            let Some(bit) = attribute_bit(index) else {
+                continue;
+            };
             if request.attribute_mask & bit == 0 {
                 continue;
             }
@@ -789,27 +818,32 @@ impl Mib {
             if attribute.table_row_len.is_some() && request.attribute_mask.count_ones() != 1 {
                 return Response::new(request, RESULT_PARAMETER_ERROR);
             }
-            let end = cursor + length;
-            if end > request.content.len() {
+            let Some(end) = cursor.checked_add(length) else {
                 return Response::new(request, RESULT_PARAMETER_ERROR);
-            }
+            };
+            let Some(slice) = request.content.get(cursor..end) else {
+                return Response::new(request, RESULT_PARAMETER_ERROR);
+            };
             if request.class_id == CLASS_EXTENDED_VLAN_TAGGING
-                && ((index == 1 && !matches!(request.content[cursor], 0..=7 | 9..=12))
-                    || (index == 5 && request.content[cursor] > 8)
-                    || (index == 6 && !valid_extended_vlan_row(&request.content[cursor..end]))) {
+                && ((index == 1 && !matches!(slice.first().copied(), Some(0..=7 | 9..=12)))
+                    || (index == 5 && slice.first().copied().unwrap_or(u8::MAX) > 8)
+                    || (index == 6 && !valid_extended_vlan_row(slice))) {
                 return Response::new(request, RESULT_PARAMETER_ERROR);
             }
             if request.class_id == CLASS_IEEE_8021P_MAPPER
-                && index == 10 && request.content[cursor] > 1 {
+                && index == 10 && slice.first().copied().unwrap_or(u8::MAX) > 1 {
                 return Response::new(request, RESULT_PARAMETER_ERROR);
             }
             if request.class_id == CLASS_EXTENDED_VLAN_TAGGING && index == 6 {
+                let (Some(key_bytes), Some(tail_bytes)) = (slice.get(..8), slice.get(8..)) else {
+                    return Response::new(request, RESULT_PARAMETER_ERROR);
+                };
                 let mut trial = attribute.table_rows.clone();
-                let key = request.content[cursor..cursor + 8].to_vec();
-                if request.content[cursor + 8..end].iter().all(|byte| *byte == 0xff) {
+                let key = key_bytes.to_vec();
+                if tail_bytes.iter().all(|byte| *byte == 0xff) {
                     trial.remove(&key);
                 } else {
-                    trial.insert(key, request.content[cursor..end].to_vec());
+                    trial.insert(key, slice.to_vec());
                 }
                 if trial.len() > 32 {
                     return Response::new(request, RESULT_PROCESSING_ERROR);
@@ -817,7 +851,7 @@ impl Mib {
             }
             updates.push((
                 index,
-                request.content[cursor..end].to_vec(),
+                slice.to_vec(),
                 attribute.table_row_len.is_some(),
             ));
             cursor = end;
@@ -832,16 +866,15 @@ impl Mib {
         }
 
         for (index, value, is_table) in updates {
-            let attribute = entity
-                .attributes
-                .get_mut(&index)
-                .expect("attribute was validated above");
+            let Some(attribute) = entity.attributes.get_mut(&index) else {
+                return Response::new(request, RESULT_ATTRIBUTE_FAILED);
+            };
             if is_table {
-                if value.len() < 8 {
+                let (Some(key_bytes), Some(tail_bytes)) = (value.get(..8), value.get(8..)) else {
                     return Response::new(request, RESULT_PARAMETER_ERROR);
-                }
-                let key = value[..8].to_vec();
-                if value[8..].iter().all(|byte| *byte == 0xff) {
+                };
+                let key = key_bytes.to_vec();
+                if tail_bytes.iter().all(|byte| *byte == 0xff) {
                     attribute.table_rows.remove(&key);
                 } else {
                     attribute.table_rows.insert(key, value);
@@ -875,42 +908,61 @@ impl Mib {
                      * Class 332 challenge rows use the first byte as their key, and
                      * row zero clears the table. Rewriting a key replaces its row.
                      */
+                    let row_key = *value.first().ok_or(())?;
                     let attribute = entity.attributes.get_mut(index).ok_or(())?;
-                    if value[0] == 0 {
+                    if row_key == 0 {
                         attribute.table_rows.clear();
                     } else {
-                        attribute.table_rows.insert(vec![value[0]], value.clone());
+                        attribute.table_rows.insert(vec![row_key], value.clone());
                     }
                     let status_index = if *index == 2 { 3 } else { 8 };
-                    entity.attributes.get_mut(&status_index).ok_or(())?.value[0] = 0;
+                    let status = entity
+                        .attributes
+                        .get_mut(&status_index)
+                        .and_then(|attr| attr.value.first_mut())
+                        .ok_or(())?;
+                    *status = 0;
                 }
                 (1, false) => {
                     entity.attributes.get_mut(index).ok_or(())?.value = value.clone();
-                    entity.attributes.get_mut(&3).ok_or(())?.value[0] = 0;
+                    let status = entity
+                        .attributes
+                        .get_mut(&3)
+                        .and_then(|attr| attr.value.first_mut())
+                        .ok_or(())?;
+                    *status = 0;
                 }
                 (11, true) => {
-                    if value[0] > 2 || (value[0] != 2 && ((value[1] & 63) != 0 || !(1..=2).contains(&(value[1] >> 6)))) { return Err(()); }
+                    let control = *value.first().ok_or(())?;
+                    let row_id = *value.get(1).ok_or(())?;
+                    if control > 2
+                        || (control != 2 && ((row_id & 63) != 0 || !(1..=2).contains(&(row_id >> 6))))
+                    {
+                        return Err(());
+                    }
                     /*
                      * Broadcast key rows are keyed by the row identifier (key index
                      * and fragment number). Row control bits 2..1 select set row,
                      * clear row, or clear table.
                      */
                     let attribute = entity.attributes.get_mut(index).ok_or(())?;
-                    match value[0] & 0x03 {
+                    match control & 0x03 {
                         0 => {
-                            attribute.table_rows.insert(vec![value[1]], value.clone());
+                            attribute.table_rows.insert(vec![row_id], value.clone());
                         }
                         1 => {
-                            attribute.table_rows.remove(&[value[1]][..]);
+                            attribute.table_rows.remove(&[row_id][..]);
                         }
                         2 => attribute.table_rows.clear(),
                         _ => return Err(()),
                     }
                 }
-                (3 | 8, false) if value[0] <= 1 => {
+                (3 | 8, false) if value.first().copied().is_some_and(|v| v <= 1) => {
+                    let new_state = *value.first().ok_or(())?;
                     let attribute = entity.attributes.get_mut(index).ok_or(())?;
-                    let rising_edge = attribute.value[0] == 0 && value[0] == 1;
-                    attribute.value[0] = value[0];
+                    let current = attribute.value.first_mut().ok_or(())?;
+                    let rising_edge = *current == 0 && new_state == 1;
+                    *current = new_state;
                     run_step1 |= *index == 3 && rising_edge;
                     run_step2 |= *index == 8 && rising_edge;
                 }
@@ -978,7 +1030,8 @@ impl Mib {
             .and_then(|attribute| attribute.table_rows.values().next())
             .and_then(|row| row.get(1..17));
 
-        if received != Some(expected.as_slice()) {
+        let valid = received.is_some_and(|tag| security::constant_time_eq(tag, &expected));
+        if !valid {
             self.set_enhanced_authentication_state(4);
             return Ok(());
         }
@@ -1007,7 +1060,9 @@ impl Mib {
             .ok_or(())?;
         let mut challenges = Vec::with_capacity(attribute.table_rows.len());
         for (position, (index, row)) in attribute.table_rows.iter().enumerate() {
-            if indexed && index[0] as usize != position + 1 { return Err(()); }
+            if indexed && index.first().copied().map(usize::from) != Some(position + 1) {
+                return Err(());
+            }
             let bytes = if indexed {
                 row.get(1..17)
             } else {
@@ -1027,22 +1082,25 @@ impl Mib {
     }
 
     fn queue_avc(&mut self, attribute_index: u8, value: Vec<u8>) {
+        let Some(attribute_mask) = attribute_bit(attribute_index) else {
+            return;
+        };
         self.attribute_value_changes.push(AttributeValueChange {
             class_id: CLASS_ENHANCED_SECURITY_CONTROL,
             entity_id: 0,
-            attribute_mask: attribute_bit(attribute_index)
-                .expect("Class 332 attribute index is valid"),
+            attribute_mask,
             value,
         });
     }
 
     fn set_enhanced_authentication_state(&mut self, state: u8) {
-        if let Some(attribute) = self
+        if let Some(first) = self
             .entities
             .get_mut(&(CLASS_ENHANCED_SECURITY_CONTROL, 0))
             .and_then(|entity| entity.attributes.get_mut(&9))
+            .and_then(|attribute| attribute.value.first_mut())
         {
-            attribute.value[0] = state;
+            *first = state;
         }
         self.queue_avc(9, vec![state]);
     }
@@ -1155,13 +1213,10 @@ impl Mib {
             .entities
             .get_mut(&(CLASS_ONU_DATA, 0))
             .and_then(|entity| entity.attributes.get_mut(&1))
+            .and_then(|attribute| attribute.value.first_mut())
         {
             // G.988 MIB Data Sync cycles through 1..255; zero represents reset state.
-            sync.value[0] = if sync.value[0] == 255 {
-                1
-            } else {
-                sync.value[0] + 1
-            };
+            *sync = if *sync == 255 { 1 } else { *sync + 1 };
         }
     }
 
@@ -1191,8 +1246,11 @@ impl Mib {
         let mut profiles = BTreeMap::<(u16, u16), u16>::new();
         for (&(class, id), entity) in &self.entities {
             if class != CLASS_EXTENDED_VLAN_TAGGING { continue; }
-            let attr = |i| entity.attributes.get(&i).map(|a| a.value.as_slice()).unwrap();
-            let class = match attr(1)[0] {
+            let attr = |i| entity.attributes.get(&i).map(|a| a.value.as_slice());
+            let Some(assoc_type) = attr(1).and_then(|v| v.first()).copied() else {
+                continue;
+            };
+            let class = match assoc_type {
                 0 => CLASS_MAC_BRIDGE_PORT_CONFIG_DATA,
                 1 => CLASS_IEEE_8021P_MAPPER,
                 2 => CLASS_PPTP_ETHERNET_UNI,
@@ -1201,23 +1259,44 @@ impl Mib {
                 10 => CLASS_VEIP,
                 _ => continue,
             };
-            profiles.insert((class, be_u16(attr(7)).unwrap()), id);
+            let (Some(assoc_ptr), Some(input_tpid), Some(output_tpid), Some(downstream_mode), Some(dscp), Some(table)) = (
+                attr(7).and_then(be_u16),
+                attr(3).and_then(be_u16),
+                attr(4).and_then(be_u16),
+                attr(5).and_then(|v| v.first()).copied(),
+                attr(8).and_then(|v| <[u8; 24]>::try_from(v).ok()),
+                entity.attributes.get(&6),
+            ) else {
+                continue;
+            };
+            let rows = table
+                .table_rows
+                .values()
+                .filter_map(|row| <[u8; 16]>::try_from(row.as_slice()).ok())
+                .collect();
+            profiles.insert((class, assoc_ptr), id);
             snapshot.vlan_profiles.push(VlanProfile {
-                entity_id: id, input_tpid: be_u16(attr(3)).unwrap(),
-                output_tpid: be_u16(attr(4)).unwrap(), downstream_mode: attr(5)[0],
-                dscp: attr(8).try_into().unwrap(),
-                rows: entity.attributes[&6].table_rows.values()
-                    .map(|row| row.as_slice().try_into().unwrap()).collect(),
+                entity_id: id,
+                input_tpid,
+                output_tpid,
+                downstream_mode,
+                dscp,
+                rows,
             });
         }
         let profile = |class, id| profiles.get(&(class, id)).copied();
         let mut uni_profiles = BTreeMap::<u16, [Option<u16>; 2]>::new();
         for (&(class, id), entity) in &self.entities {
             if class != CLASS_MAC_BRIDGE_PORT_CONFIG_DATA { continue; }
-            let attr = |i| entity.attributes.get(&i).map(|a| a.value.as_slice()).unwrap();
-            let tp_class = match attr(3)[0] { 1 => CLASS_PPTP_ETHERNET_UNI, 11 => CLASS_VEIP, _ => continue };
-            uni_profiles.insert(be_u16(attr(1)).unwrap(),
-                [profile(tp_class, be_u16(attr(4)).unwrap()), profile(class, id)]);
+            let attr = |i| entity.attributes.get(&i).map(|a| a.value.as_slice());
+            let Some(tp_type) = attr(3).and_then(|v| v.first()).copied() else {
+                continue;
+            };
+            let tp_class = match tp_type { 1 => CLASS_PPTP_ETHERNET_UNI, 11 => CLASS_VEIP, _ => continue };
+            let (Some(bridge_id), Some(tp_ptr)) = (attr(1).and_then(be_u16), attr(4).and_then(be_u16)) else {
+                continue;
+            };
+            uni_profiles.insert(bridge_id, [profile(tp_class, tp_ptr), profile(class, id)]);
         }
 
         if let Some(olt) = self.entities.get(&(CLASS_OLT_G, 0)) {
@@ -1244,7 +1323,13 @@ impl Mib {
             snapshot.broadcast_key_indexes = security
                 .attributes
                 .get(&11)
-                .map(|table| table.table_rows.keys().map(|row| row[0] >> 6).collect())
+                .map(|table| {
+                    table
+                        .table_rows
+                        .keys()
+                        .filter_map(|row| row.first().map(|byte| byte >> 6))
+                        .collect()
+                })
                 .unwrap_or_default();
         }
 
@@ -1369,6 +1454,23 @@ impl Mib {
                     .unwrap_or(pointer);
                 if let Some(path) = unicast_by_entity.get(&ctp_entity) {
                     let iwtp_profile = profile(CLASS_GEM_INTERWORKING_TP, pointer);
+                    let unmarked_raw = mapper
+                        .attributes
+                        .get(&10)
+                        .and_then(|a| a.value.first())
+                        .copied()
+                        .unwrap_or(0);
+                    let default_prio = mapper
+                        .attributes
+                        .get(&12)
+                        .and_then(|a| a.value.first())
+                        .copied()
+                        .unwrap_or(0);
+                    let mapper_dscp = mapper
+                        .attributes
+                        .get(&11)
+                        .and_then(|a| <[u8; 24]>::try_from(a.value.as_slice()).ok())
+                        .unwrap_or([0; 24]);
                     let mapped = mapper_paths
                         .entry((mapper_id, path.gem_id, iwtp_profile))
                         .or_insert_with(|| {
@@ -1376,16 +1478,16 @@ impl Mib {
                             mapped.pbit_mask = 0;
                             mapped.vlan_profiles[3] = profile(CLASS_IEEE_8021P_MAPPER, mapper_id);
                             mapped.vlan_profiles[4] = iwtp_profile;
-                            mapped.unmarked_mode = if mapper.attributes[&10].value[0] == 0 { 1 } else { 2 };
-                            mapped.default_priority = mapper.attributes[&12].value[0] & 7;
-                            mapped.mapper_dscp = mapper.attributes[&11].value.as_slice().try_into().unwrap();
+                            mapped.unmarked_mode = if unmarked_raw == 0 { 1 } else { 2 };
+                            mapped.default_priority = default_prio & 7;
+                            mapped.mapper_dscp = mapper_dscp;
                             mapped
                         });
                     mapped.pbit_mask |= path.pbit_mask & (1 << pbit);
                 }
             }
-            if mapper.attributes[&13].value[0] == 7
-                && be_u16(&mapper.attributes[&1].value) == Some(VEIP_ENTITY) {
+            if mapper.attributes.get(&13).and_then(|a| a.value.first()).copied() == Some(7)
+                && mapper.attributes.get(&1).and_then(|a| be_u16(&a.value)) == Some(VEIP_ENTITY) {
                 snapshot.data_paths.extend(mapper_paths.iter()
                     .filter(|((id, _, _), _)| *id == mapper_id)
                     .map(|(_, path)| {
@@ -1439,7 +1541,9 @@ impl Mib {
                     .collect::<Vec<_>>(),
                 _ => Vec::new(),
             };
-            let bridge = bridge.attributes.get(&1).and_then(|a| be_u16(&a.value)).unwrap();
+            let Some(bridge) = bridge.attributes.get(&1).and_then(|a| be_u16(&a.value)) else {
+                continue;
+            };
             let uni = uni_profiles.get(&bridge).copied().unwrap_or([
                 profile(CLASS_VEIP, VEIP_ENTITY), None]);
             for path in &mut paths {
@@ -1664,25 +1768,64 @@ impl Mib {
             .map(|&(queue, _)| queue).collect();
         let scheduling = |id| -> Result<(bool, u16), i32> {
             let queue = self.entities.get(&(CLASS_PRIORITY_QUEUE, id)).ok_or(-22)?;
-            let related = &queue.attributes[&6].value;
-            let scheduler = be_u16(&queue.attributes[&7].value).unwrap();
+            let related = queue
+                .attributes
+                .get(&6)
+                .map(|a| a.value.as_slice())
+                .filter(|v| v.len() >= 4)
+                .ok_or(-22)?;
+            let scheduler = queue
+                .attributes
+                .get(&7)
+                .and_then(|a| be_u16(&a.value))
+                .ok_or(-22)?;
             let policy_entity = if scheduler & 0x8000 != 0 {
                 (CLASS_TRAFFIC_SCHEDULER, scheduler)
             } else {
-                (CLASS_TCONT, be_u16(related).unwrap())
+                (CLASS_TCONT, be_u16(related).ok_or(-22)?)
             };
-            let wrr = self.entities.get(&policy_entity).ok_or(-22)?.attributes[&3].value[0] == 2;
-            Ok((wrr, if wrr { u16::from(queue.attributes[&8].value[0]) }
-                else { be_u16(&related[2..]).unwrap() }))
+            let wrr = self
+                .entities
+                .get(&policy_entity)
+                .and_then(|e| e.attributes.get(&3))
+                .and_then(|a| a.value.first())
+                .copied()
+                .ok_or(-22)?
+                == 2;
+            let value = if wrr {
+                u16::from(
+                    queue
+                        .attributes
+                        .get(&8)
+                        .and_then(|a| a.value.first())
+                        .copied()
+                        .ok_or(-22)?,
+                )
+            } else {
+                related.get(2..).and_then(be_u16).ok_or(-22)?
+            };
+            Ok((wrr, value))
         };
         let owner = |id| -> Result<u16, i32> {
             let queue = self.entities.get(&(CLASS_PRIORITY_QUEUE, id)).ok_or(-22)?;
-            let related = &queue.attributes[&6].value;
-            let port = u16::from_be_bytes([related[0], related[1]]);
-            let scheduler_id = be_u16(&queue.attributes[&7].value).unwrap();
+            let related = queue
+                .attributes
+                .get(&6)
+                .map(|a| a.value.as_slice())
+                .ok_or(-22)?;
+            let port = be_u16(related).ok_or(-22)?;
+            let scheduler_id = queue
+                .attributes
+                .get(&7)
+                .and_then(|a| be_u16(&a.value))
+                .ok_or(-22)?;
             if let Some(scheduler) = self.entities.get(&(CLASS_TRAFFIC_SCHEDULER, scheduler_id)) {
-                if scheduler.attributes[&3].value[0] == 2 {
-                    return Ok(be_u16(&scheduler.attributes[&1].value).unwrap());
+                if scheduler.attributes.get(&3).and_then(|a| a.value.first()).copied() == Some(2) {
+                    return scheduler
+                        .attributes
+                        .get(&1)
+                        .and_then(|a| be_u16(&a.value))
+                        .ok_or(-22);
                 }
             }
             Ok(port)
@@ -1703,9 +1846,19 @@ impl Mib {
         for path in self.provisioning_snapshot().data_paths {
             if path.multicast || path.pbit_mask == 0 { continue; }
             if let Some((&(_, id), ctp)) = self.entities.iter().find(|(&(class, _), entity)|
-                class == CLASS_GEM_PORT_NETWORK_CTP && be_u16(&entity.attributes[&1].value) == Some(path.gem_id)) {
-                desired.insert(id, (be_u16(&ctp.attributes[&4].value).unwrap(),
-                                    be_u16(&ctp.attributes[&2].value).unwrap()));
+                class == CLASS_GEM_PORT_NETWORK_CTP
+                    && entity.attributes.get(&1).and_then(|a| be_u16(&a.value)) == Some(path.gem_id)) {
+                let requested = ctp
+                    .attributes
+                    .get(&4)
+                    .and_then(|a| be_u16(&a.value))
+                    .ok_or(-22)?;
+                let port = ctp
+                    .attributes
+                    .get(&2)
+                    .and_then(|a| be_u16(&a.value))
+                    .ok_or(-22)?;
+                desired.insert(id, (requested, port));
             }
         }
         self.gem_queue_bindings.retain(|id, _| desired.contains_key(id));
@@ -1792,7 +1945,7 @@ fn omci_text(value: &[u8]) -> String {
 fn valid_extended_vlan_row(row: &[u8]) -> bool {
     if row.len() != 16 { return false; }
     if row[8..].iter().all(|byte| *byte == 0xff) { return true; }
-    let word = |offset| u32::from_be_bytes(row[offset..offset + 4].try_into().unwrap());
+    let word = |offset| u32::from_be_bytes([row[offset], row[offset + 1], row[offset + 2], row[offset + 3]]);
     let input = if row[4] >> 4 == 15 { 0 } else if row[0] >> 4 == 15 { 1 } else { 2 };
     if input == 0 && row[0] >> 4 != 15 { return false; }
     if word(4) & 15 > 5 || (word(4) >> 4) & 255 > 2 { return false; }
@@ -2401,5 +2554,121 @@ mod tests {
             content: &empty,
         };
         assert_eq!(mib.dispatch(&request).result(), Some(RESULT_PARAMETER_ERROR));
+    }
+
+    #[test]
+    fn get_next_on_empty_table_rejects_nonzero_sequence_without_panicking() {
+        let mut mib = Mib::from_identity(&IdentityConfig::default());
+        mib.table_snapshot = Some(TableSnapshot {
+            class_id: CLASS_EXTENDED_VLAN_TAGGING,
+            entity_id: 1,
+            attribute_mask: 0x0002,
+            bytes: Vec::new(),
+        });
+        let seq1 = 1u16.to_be_bytes();
+        let req1 = Request {
+            encoding: crate::protocol::Encoding::Baseline,
+            tci: 1,
+            message_type: ACTION_GET_NEXT,
+            action: ACTION_GET_NEXT,
+            class_id: CLASS_EXTENDED_VLAN_TAGGING,
+            entity_id: 1,
+            attribute_mask: 0x0002,
+            payload: &seq1,
+            content: &seq1,
+        };
+        assert_eq!(mib.dispatch(&req1).result(), Some(RESULT_PARAMETER_ERROR));
+
+        let seq0 = 0u16.to_be_bytes();
+        let req0 = Request {
+            payload: &seq0,
+            content: &seq0,
+            ..req1
+        };
+        assert_eq!(mib.dispatch(&req0).result(), Some(RESULT_SUCCESS));
+    }
+
+    #[test]
+    fn enhanced_security_step2_verifies_cmac_and_sets_msk() {
+        let psk = [0x33u8; 16];
+        let mut identity = IdentityConfig::default();
+        identity.psk = Some(psk);
+        let mut mib = Mib::from_identity(&identity);
+
+        let olt_challenge = [0x55u8; 16];
+        let mut row = vec![1u8];
+        row.extend_from_slice(&olt_challenge);
+        let set_olt = Request {
+            encoding: crate::protocol::Encoding::Baseline,
+            tci: 1,
+            message_type: ACTION_SET,
+            action: ACTION_SET,
+            class_id: CLASS_ENHANCED_SECURITY_CONTROL,
+            entity_id: 0,
+            attribute_mask: attribute_bit(2).unwrap(),
+            payload: &row,
+            content: &row,
+        };
+        assert_eq!(mib.dispatch(&set_olt).result(), Some(RESULT_SUCCESS));
+
+        let one = [1u8];
+        let trigger1 = Request {
+            attribute_mask: attribute_bit(3).unwrap(),
+            payload: &one,
+            content: &one,
+            ..set_olt
+        };
+        assert_eq!(mib.dispatch(&trigger1).result(), Some(RESULT_SUCCESS));
+        let onu_challenge: [u8; 16] = mib.entities[&(CLASS_ENHANCED_SECURITY_CONTROL, 0)]
+            .attributes[&5]
+            .table_rows[&vec![1]]
+            .as_slice()
+            .try_into()
+            .unwrap();
+        let expected_tag = security::authentication_result(
+            &psk,
+            &[olt_challenge],
+            &[onu_challenge],
+            &mib.onu_serial,
+            false,
+        )
+        .unwrap();
+
+        // Wrong tag -> state 4, no MSK.
+        let mut bad_row = vec![1u8];
+        bad_row.extend_from_slice(&expected_tag);
+        bad_row[16] ^= 0x01;
+        let set_bad = Request {
+            attribute_mask: attribute_bit(7).unwrap(),
+            payload: &bad_row,
+            content: &bad_row,
+            ..set_olt
+        };
+        assert_eq!(mib.dispatch(&set_bad).result(), Some(RESULT_SUCCESS));
+        let trigger2 = Request {
+            attribute_mask: attribute_bit(8).unwrap(),
+            payload: &one,
+            content: &one,
+            ..set_olt
+        };
+        assert_eq!(mib.dispatch(&trigger2).result(), Some(RESULT_SUCCESS));
+        assert!(mib.take_pending_master_session_key().is_none());
+        assert_eq!(
+            mib.entities[&(CLASS_ENHANCED_SECURITY_CONTROL, 0)].attributes[&9].value[0],
+            4
+        );
+
+        // Correct tag -> pending MSK set.
+        let mut good_row = vec![1u8];
+        good_row.extend_from_slice(&expected_tag);
+        let set_good = Request {
+            attribute_mask: attribute_bit(7).unwrap(),
+            payload: &good_row,
+            content: &good_row,
+            ..set_olt
+        };
+        assert_eq!(mib.dispatch(&set_good).result(), Some(RESULT_SUCCESS));
+        assert_eq!(mib.dispatch(&trigger2).result(), Some(RESULT_SUCCESS));
+        assert!(mib.take_pending_master_session_key().is_some());
     }
 }

@@ -6,6 +6,7 @@
 #include <stdint.h>
 #include <stdbool.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <unistd.h>
 #include <uci.h>
 #include "pon-config.h"
@@ -78,17 +79,68 @@ static bool read_text(const char *path, char *output, size_t capacity)
 	return true;
 }
 
-static void redact(const char *value, size_t length, char prefix[5], char digest[9])
+static void secure_zero(void *ptr, size_t len)
 {
-	uint8_t bytes[4] = {};
-	size_t copy = length < sizeof(bytes) ? length : sizeof(bytes);
+	volatile unsigned char *p = ptr;
 
-	prefix[0] = '\0';
+	while (len--)
+		*p++ = 0;
+}
+
+static void json_escape(const char *input, char *output, size_t capacity)
+{
+	size_t used = 0;
+
+	if (!capacity)
+		return;
+	for (; input && *input && used + 1 < capacity; input++) {
+		unsigned char value = (unsigned char)*input;
+
+		if (value == '"' || value == '\\') {
+			if (used + 2 >= capacity)
+				break;
+			output[used++] = '\\';
+			output[used++] = (char)value;
+		} else if (value == '\n') {
+			if (used + 2 >= capacity)
+				break;
+			output[used++] = '\\';
+			output[used++] = 'n';
+		} else if (value == '\r') {
+			if (used + 2 >= capacity)
+				break;
+			output[used++] = '\\';
+			output[used++] = 'r';
+		} else if (value == '\t') {
+			if (used + 2 >= capacity)
+				break;
+			output[used++] = '\\';
+			output[used++] = 't';
+		} else if (value < 0x20) {
+			if (used + 6 >= capacity)
+				break;
+			used += (size_t)snprintf(output + used, capacity - used, "\\u%04x", value);
+		} else {
+			output[used++] = (char)value;
+		}
+	}
+	output[used] = '\0';
+}
+
+static void redact(const char *value, size_t length, char *prefix, char digest[9])
+{
+	if (prefix)
+		prefix[0] = '\0';
 	digest[0] = '\0';
 	if (!value || !length)
 		return;
-	memcpy(bytes, value, copy);
-	snprintf(prefix, 5, "%02x%02x", bytes[0], bytes[1]);
+	if (prefix) {
+		uint8_t bytes[4] = {};
+		size_t copy = length < sizeof(bytes) ? length : sizeof(bytes);
+
+		memcpy(bytes, value, copy);
+		snprintf(prefix, 5, "%02x%02x", bytes[0], bytes[1]);
+	}
 	pon_sha256_prefix8(value, length, digest);
 }
 
@@ -97,39 +149,56 @@ static void publish_status(const char *mode, const char *serial, size_t serial_l
 			   const char *password, size_t password_length, const char *password_source,
 			   const char *identity_file, bool write_ok, const char *error, bool emit)
 {
-	char serial_prefix[5], serial_digest[9], password_prefix[5], password_digest[9];
+	char serial_prefix[5], serial_digest[9], password_digest[9];
+	char escaped_mode[128], escaped_file[512], escaped_error[128];
 	char temporary[256], json[2048];
-	FILE *stream;
-	int length;
+	struct stat st;
+	size_t offset = 0;
+	int fd, length;
 
 	redact(serial, serial_length, serial_prefix, serial_digest);
-	redact(password, password_length, password_prefix, password_digest);
+	redact(password, password_length, NULL, password_digest);
+	json_escape(mode, escaped_mode, sizeof(escaped_mode));
+	json_escape(identity_file, escaped_file, sizeof(escaped_file));
+	json_escape(error ? error : "", escaped_error, sizeof(escaped_error));
 	length = snprintf(json, sizeof(json),
 		"{\"pid\":%ld,\"updated_ms\":%llu,\"mode\":\"%s\","
 		"\"serial_len\":%zu,\"serial_prefix\":\"%s\",\"serial_sha256_8\":\"%s\","
 		"\"serial_source\":\"%s\",\"password_field\":\"%s\",\"password_len\":%zu,"
-		"\"password_prefix\":\"%s\",\"password_sha256_8\":\"%s\","
+		"\"password_sha256_8\":\"%s\","
 		"\"password_source\":\"%s\",\"identity_file\":\"%s\","
 		"\"write_ok\":%s,\"error\":\"%s\"}\n",
-		(long)getpid(), (unsigned long long)pon_wall_ms(), mode,
+		(long)getpid(), (unsigned long long)pon_wall_ms(), escaped_mode,
 		serial_length, serial_prefix, serial_digest, serial_source,
-		password_field, password_length, password_prefix, password_digest,
-		password_source, identity_file, write_ok ? "true" : "false",
-		error ? error : "");
+		password_field, password_length, password_digest,
+		password_source, escaped_file, write_ok ? "true" : "false",
+		escaped_error);
 	if (length < 0 || (size_t)length >= sizeof(json))
 		return;
 	if (emit)
 		fputs(json, stdout);
 	snprintf(temporary, sizeof(temporary), "%s.%ld", PON_IDENTITY_STATUS, (long)getpid());
-	stream = fopen(temporary, "w");
-	if (!stream)
+	fd = open(temporary, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, 0600);
+	if (fd < 0)
 		return;
-	if (fwrite(json, 1, length, stream) != (size_t)length) {
-		fclose(stream);
+	if (fstat(fd, &st) || !S_ISREG(st.st_mode) || fchmod(fd, 0600)) {
+		close(fd);
 		unlink(temporary);
 		return;
 	}
-	if (fclose(stream) || rename(temporary, PON_IDENTITY_STATUS))
+	while (offset < (size_t)length) {
+		ssize_t written = write(fd, json + offset, (size_t)length - offset);
+
+		if (written <= 0) {
+			if (written < 0 && errno == EINTR)
+				continue;
+			close(fd);
+			unlink(temporary);
+			return;
+		}
+		offset += (size_t)written;
+	}
+	if (close(fd) || rename(temporary, PON_IDENTITY_STATUS))
 		unlink(temporary);
 }
 
@@ -149,8 +218,10 @@ int main(int argc, char **argv)
 		fprintf(stderr, "Usage: pon-identity <identity-file> <serial> <mode> [--json]\n");
 		return 2;
 	}
+	umask(0077);
 	emit = argc == 5;
 	if (serial_decode(argv[2], identity)) {
+		secure_zero(identity, sizeof(identity));
 		fprintf(stderr, "PON serial must be VVVVXXXXXXXX or 16 hex digits\n");
 		return 2;
 	}
@@ -213,6 +284,7 @@ int main(int argc, char **argv)
 		       password, length, password && length ? "uci" : "none",
 		       argv[1], write_ok, write_error, emit);
 out:
+	secure_zero(identity, sizeof(identity));
 	uci_free_context(config.context);
 	return result;
 }

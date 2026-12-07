@@ -67,6 +67,46 @@ static void toggle_verbose(int signal_number)
 	verbose = !verbose;
 }
 
+static void secure_zero(void *ptr, size_t len)
+{
+	volatile unsigned char *p = ptr;
+
+	while (len--)
+		*p++ = 0;
+}
+
+static int fputs_json_string(FILE *stream, const char *text)
+{
+	const unsigned char *cursor = (const unsigned char *)(text ? text : "");
+
+	if (fputc('"', stream) == EOF)
+		return -1;
+	for (; *cursor; cursor++) {
+		unsigned char value = *cursor;
+
+		if (value == '"' || value == '\\') {
+			if (fputc('\\', stream) == EOF || fputc(value, stream) == EOF)
+				return -1;
+		} else if (value == '\n') {
+			if (fputs("\\n", stream) == EOF)
+				return -1;
+		} else if (value == '\r') {
+			if (fputs("\\r", stream) == EOF)
+				return -1;
+		} else if (value == '\t') {
+			if (fputs("\\t", stream) == EOF)
+				return -1;
+		} else if (value < 0x20) {
+			if (fprintf(stream, "\\u%04x", value) < 0)
+				return -1;
+		} else {
+			if (fputc(value, stream) == EOF)
+				return -1;
+		}
+	}
+	return fputc('"', stream) == EOF ? -1 : 0;
+}
+
 static int put_file(const char *path, const void *data, size_t length)
 {
 	int fd = open(path, O_WRONLY | O_CLOEXEC), result;
@@ -270,35 +310,47 @@ static void publish_status_json(const struct omci_agent *agent,
 	if (!stream)
 		return;
 	if (fprintf(stream,
-		"{\"pid\":%ld,\"process_start\":\"%s\",\"updated_ms\":%llu,"
-		"\"mode\":\"%s\",\"onu_id\":%s,\"ploam_state\":%s,\"omcc\":%s,"
+		"{\"pid\":%ld,\"process_start\":", (long)getpid()) < 0 ||
+	    fputs_json_string(stream, starttime) < 0 ||
+	    fprintf(stream, ",\"updated_ms\":%llu,\"mode\":",
+		(unsigned long long)now.tv_sec * 1000 + now.tv_nsec / 1000000) < 0 ||
+	    fputs_json_string(stream, protocol) < 0 ||
+	    fprintf(stream,
+		",\"onu_id\":%s,\"ploam_state\":%s,\"omcc\":%s,"
 		"\"omcc_onu_id\":%s,\"ploam_rx\":%s,\"ploam_tx\":%s,"
 		"\"ploam_mic_errors\":%s,\"pon_omci_link_up\":%s,"
 		"\"omci_rx\":%llu,\"omci_tx\":%llu,\"omci_invalid\":%llu,"
 		"\"last_rx_type\":%u,\"last_rx_tid\":%u,"
-		"\"last_tx_type\":%u,\"last_tx_tid\":%u,\"last_error\":\"%s\","
-		"\"mib_upload\":%llu,\"mib_upload_next\":%llu,\"avc\":%llu,"
-		"\"restarts\":%llu,\"paths\":%u,\"paths_error\":%d,"
-		"\"session\":%llu,\"auth\":%u,\"driver_state\":\"%s\","
-		"\"driver_activation\":\"%s\",\"driver_mac\":\"%s\",\"data_path\":\"%s\","
-		"\"olt\":%d,\"olt_vendor\":\"%s\",\"olt_equipment\":\"%s\",\"olt_version\":\"%s\"}\n",
-		(long)getpid(), starttime,
-		(unsigned long long)now.tv_sec * 1000 + now.tv_nsec / 1000000,
-		protocol,
+		"\"last_tx_type\":%u,\"last_tx_tid\":%u,\"last_error\":",
 		onu_id[0] ? onu_id : "null", ploam_state[0] ? ploam_state : "null",
 		omcc[0] ? omcc : "null", omcc_onu_id[0] ? omcc_onu_id : "null",
 		ploam_rx[0] ? ploam_rx : "null", ploam_tx[0] ? ploam_tx : "null",
 		mic_errors[0] ? mic_errors : "null", link_up ? "true" : "false",
 		received, transmitted, invalid, observation->last_rx_type,
-		observation->last_rx_tid, observation->last_tx_type, observation->last_tx_tid,
-		observation->last_error[0] ? observation->last_error : "none",
+		observation->last_rx_tid, observation->last_tx_type, observation->last_tx_tid) < 0 ||
+	    fputs_json_string(stream, observation->last_error[0] ? observation->last_error : "none") < 0 ||
+	    fprintf(stream,
+		",\"mib_upload\":%llu,\"mib_upload_next\":%llu,\"avc\":%llu,"
+		"\"restarts\":%llu,\"paths\":%u,\"paths_error\":%d,"
+		"\"session\":%llu,\"auth\":%u,\"driver_state\":",
 		observation->mib_upload, observation->mib_upload_next, observation->avc,
 		observation->restarts,
 		business->length >= 12 ? business->applied[2] | (unsigned int)business->applied[3] << 8 : 0,
-		business->error, session, auth, state, activation, mac, data_path,
-		olt_present, olt_vendor[0] ? olt_vendor : "-",
-		olt_equipment[0] ? olt_equipment : "-",
-		olt_version[0] ? olt_version : "-") < 0)
+		business->error, session, auth) < 0 ||
+	    fputs_json_string(stream, state) < 0 ||
+	    fputs(",\"driver_activation\":", stream) == EOF ||
+	    fputs_json_string(stream, activation) < 0 ||
+	    fputs(",\"driver_mac\":", stream) == EOF ||
+	    fputs_json_string(stream, mac) < 0 ||
+	    fputs(",\"data_path\":", stream) == EOF ||
+	    fputs_json_string(stream, data_path) < 0 ||
+	    fprintf(stream, ",\"olt\":%d,\"olt_vendor\":", olt_present) < 0 ||
+	    fputs_json_string(stream, olt_vendor[0] ? olt_vendor : "-") < 0 ||
+	    fputs(",\"olt_equipment\":", stream) == EOF ||
+	    fputs_json_string(stream, olt_equipment[0] ? olt_equipment : "-") < 0 ||
+	    fputs(",\"olt_version\":", stream) == EOF ||
+	    fputs_json_string(stream, olt_version[0] ? olt_version : "-") < 0 ||
+	    fputs("}\n", stream) == EOF)
 		error = EIO;
 	if (fclose(stream) && !error) error = errno;
 	if (!error && rename(temporary, PON_OMCI_STATUS_JSON)) error = errno;
@@ -440,15 +492,21 @@ static int apply_paths(void *context, const uint8_t *paths, size_t length)
 {
 	struct omci_business *business = context;
 	unsigned long long session;
-	unsigned int ready = paths_configured(&session);
+	unsigned int ready;
 	int result = 0;
 
-	if (length != (size_t)business->length || memcmp(paths, business->applied, length) ||
+	if (!paths || length < 4 || length > PATH_BYTES) {
+		business->error = -EINVAL;
+		return -EINVAL;
+	}
+	ready = paths_configured(&session);
+	if (business->length < 0 || length != (size_t)business->length ||
+	    memcmp(paths, business->applied, length) ||
 	    ((paths[2] || paths[3]) && !ready)) {
 		result = put_file(PON_SYSFS "itu_paths", paths, length);
 		if (!result) {
 			memcpy(business->applied, paths, length);
-			business->length = length;
+			business->length = (int)length;
 		} else if (result != -EAGAIN) fprintf(stderr, "OMCI business mapping: %s\n", strerror(-result));
 	}
 	business->error = result;
@@ -502,13 +560,17 @@ int main(int argc, char **argv)
 	observation.restarts = omci_restarts();
 	pon_event_append(mode, "omci_start", "daemon starting");
 	result = load_identity(&identity);
-	if (result) { fprintf(stderr, "OMCI identity: %s\n", strerror(-result)); return 1; }
+	if (result) {
+		secure_zero(&identity, sizeof(identity));
+		fprintf(stderr, "OMCI identity: %s\n", strerror(-result));
+		return 1;
+	}
 	agent = rtl9617c_omci_new(&identity);
+	secure_zero(&identity, sizeof(identity));
 	if (!agent) {
 		fprintf(stderr, "OMCI agent allocation failed\n");
 		return 1;
 	}
-	memset(&identity, 0, sizeof(identity));
 	fd = socket(AF_PACKET, SOCK_RAW | SOCK_CLOEXEC, htons(ETH_P_ALL));
 	if (fd < 0) { perror("OMCI socket"); rtl9617c_omci_free(agent); return 1; }
 	address.sll_ifindex = if_nametoindex(PON_OMCI_INTERFACE);
@@ -544,16 +606,16 @@ int main(int argc, char **argv)
 		result = poll(&pollfd, 1, PON_OMCI_POLL_MS);
 		if (result < 0) { if (errno == EINTR) continue; break; }
 		if (!result) continue;
-		length = recv(fd, input, sizeof(input), 0);
-		if (length < 0) { if (errno == EINTR || errno == ENETDOWN) continue; break; }
+		int rx_length = (int)recv(fd, input, sizeof(input), 0);
+		if (rx_length < 0) { if (errno == EINTR || errno == ENETDOWN) continue; break; }
 		received++;
 		if (received == 1)
 			pon_event_append(mode, "omci_rx_first", "first OMCI frame received");
-		observation.last_rx_type = omci_message_type(input, (size_t)length);
-		observation.last_rx_tid = omci_transaction_id(input, (size_t)length);
+		observation.last_rx_type = omci_message_type(input, (size_t)rx_length);
+		observation.last_rx_tid = omci_transaction_id(input, (size_t)rx_length);
 		if (verbose)
 			syslog(LOG_INFO, "OMCI rx type=0x%02x tid=0x%04x len=%d",
-			       observation.last_rx_type, observation.last_rx_tid, length);
+			       observation.last_rx_type, observation.last_rx_tid, rx_length);
 		switch (observation.last_rx_type) {
 		case PON_OMCI_TYPE_MIB_UPLOAD:
 			observation.mib_upload++;
@@ -568,19 +630,22 @@ int main(int argc, char **argv)
 			break;
 		}
 		uint8_t broadcast[PON_OMCI_BROADCAST_BYTES];
-		bool security_set = length >= PON_OMCI_PATHS_HEADER_BYTES &&
+		unsigned int mask_offset = (rx_length >= PON_OMCI_BASELINE_HEADER_BYTES &&
+			input[3] == PON_OMCI_EXTENDED_DEVICE_ID) ?
+			PON_OMCI_CLASS332_MASK_EXTENDED : PON_OMCI_CLASS332_MASK_BASELINE;
+		bool security_set = rx_length >= (int)(mask_offset + 2) &&
 			(input[2] & PON_OMCI_TYPE_MASK) == PON_OMCI_CLASS332_SET_TYPE &&
 			input[4] == PON_OMCI_CLASS332_ID_HIGH &&
 			input[5] == PON_OMCI_CLASS332_ID_LOW;
-		unsigned int mask_offset = input[3] == PON_OMCI_EXTENDED_DEVICE_ID ?
-			PON_OMCI_CLASS332_MASK_EXTENDED : PON_OMCI_CLASS332_MASK_BASELINE;
 		struct timespec security_received, security_replied;
 		int backend_result = 0;
 		if (security_set) clock_gettime(CLOCK_MONOTONIC, &security_received);
-		if (rtl9617c_omci_broadcast(agent, input, length, broadcast))
+		if (rtl9617c_omci_broadcast(agent, input, (size_t)rx_length, broadcast)) {
 			backend_result = put_file(PON_SYSFS "omci_broadcast", broadcast, sizeof(broadcast));
-		length = rtl9617c_omci_dispatch_apply(agent, input, length, output, &backend_result,
-			apply_paths, &business);
+			secure_zero(broadcast, sizeof(broadcast));
+		}
+		length = rtl9617c_omci_dispatch_apply(agent, input, (size_t)rx_length,
+			output, sizeof(output), &backend_result, apply_paths, &business);
 		if (backend_result < 0) {
 			business.error = backend_result;
 			snprintf(observation.last_error, sizeof(observation.last_error),
@@ -591,7 +656,7 @@ int main(int argc, char **argv)
 			snprintf(observation.last_error, sizeof(observation.last_error), "invalid");
 			continue;
 		}
-		result = send(fd, output, length, 0);
+		result = send(fd, output, (size_t)length, 0);
 		int send_error = result < 0 ? errno : 0;
 		if (result >= 0) {
 			observation.last_tx_type = omci_message_type(output, (size_t)length);
@@ -607,12 +672,16 @@ int main(int argc, char **argv)
 			pon_event_append(mode, "omci_send_error", observation.last_error);
 		}
 		if (security_set) {
+			unsigned int resp_offset = (length >= PON_OMCI_BASELINE_HEADER_BYTES &&
+				output[3] == PON_OMCI_EXTENDED_DEVICE_ID) ? 10U : 8U;
+			unsigned int resp_code = length > (int)resp_offset ? output[resp_offset] : 0xffU;
+
 			clock_gettime(CLOCK_MONOTONIC, &security_replied);
 			syslog(LOG_INFO, "Class332 SET rx=%lld.%09ld tx=%lld.%09ld tid=%02x%02x mask=%02x%02x backend=%d response=%u sent=%d",
 				(long long)security_received.tv_sec, security_received.tv_nsec,
 				(long long)security_replied.tv_sec, security_replied.tv_nsec,
 				input[0], input[1], input[mask_offset], input[mask_offset + 1],
-				backend_result, output[output[3] == 0x0b ? 10 : 8], send_error ? -send_error : result);
+				backend_result, resp_code, send_error ? -send_error : result);
 		}
 		if (result < 0) { if (send_error == ENETDOWN) continue; break; }
 		transmitted++;
@@ -621,14 +690,15 @@ int main(int argc, char **argv)
 			char text[PON_OMCI_MSK_TEXT_BYTES];
 			for (unsigned int i = 0; i < 16; i++) snprintf(text + i * 2, 3, "%02x", key[i]);
 			result = put_file(PON_SYSFS "omci_msk", text, 32);
+			secure_zero(text, sizeof(text));
+			secure_zero(key, sizeof(key));
 			clock_gettime(CLOCK_MONOTONIC, &security_replied);
 			syslog(LOG_INFO, "Class332 MSK time=%lld.%09ld result=%d",
 				(long long)security_replied.tv_sec, security_replied.tv_nsec, result);
 			rtl9617c_omci_key_complete(agent, !result);
-			memset(key, 0, sizeof(key));
 		}
-		while ((length = rtl9617c_omci_notification(agent, output)) > 0) {
-			if (send(fd, output, length, 0) < 0) break;
+		while ((length = rtl9617c_omci_notification(agent, output, sizeof(output))) > 0) {
+			if (send(fd, output, (size_t)length, 0) < 0) break;
 			transmitted++;
 			observation.last_tx_type = omci_message_type(output, (size_t)length);
 			observation.last_tx_tid = omci_transaction_id(output, (size_t)length);

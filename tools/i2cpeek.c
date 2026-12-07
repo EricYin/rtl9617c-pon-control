@@ -36,7 +36,7 @@ static int xfer(int fd, unsigned char addr, unsigned char *w, int wn,
 
 int main(int argc, char **argv)
 {
-	int fd, page, offset, len, i, ret, raw = 0, arg = 1;
+	int fd, page, offset, len, i, ret, raw = 0, arg = 1, status = 1;
 	unsigned char addr, reg, buf[256];
 
 	if (argc > 1 && !strcmp(argv[1], "-r")) {
@@ -47,35 +47,38 @@ int main(int argc, char **argv)
 		fprintf(stderr, "usage: %s [-r] bus addr page offset len\n", argv[0]);
 		return 2;
 	}
+	addr = (unsigned char)strtoul(argv[arg + 1], NULL, 0);
+	page = (int)strtol(argv[arg + 2], NULL, 0);
+	offset = (int)strtol(argv[arg + 3], NULL, 0);
+	len = (int)strtol(argv[arg + 4], NULL, 0);
+	if (len <= 0 || len > (int)sizeof(buf)) return 2;
 	fd = open(argv[arg], O_RDWR);
 	if (fd < 0) { perror("open"); return 1; }
-	addr = strtoul(argv[arg + 1], NULL, 0);
-	page = strtol(argv[arg + 2], NULL, 0);
-	offset = strtol(argv[arg + 3], NULL, 0);
-	len = strtol(argv[arg + 4], NULL, 0);
-	if (len <= 0 || len > (int)sizeof(buf)) return 2;
 	if (ioctl(fd, I2C_SLAVE_FORCE, addr) < 0) {
 		perror("I2C_SLAVE_FORCE");
-		return 1;
+		goto out;
 	}
 	if (page >= 0) {
 		unsigned char p[2] = {0x7f, (unsigned char)page};
 		ret = xfer(fd, addr, p, 2, NULL, 0);
-		if (ret) { fprintf(stderr, "page: %s\n", strerror(-ret)); return 1; }
+		if (ret) { fprintf(stderr, "page: %s\n", strerror(-ret)); goto out; }
 	}
 	reg = (unsigned char)offset;
 	ret = xfer(fd, addr, &reg, 1, buf, len);
-	if (ret) { fprintf(stderr, "read: %s\n", strerror(-ret)); return 1; }
+	if (ret) { fprintf(stderr, "read: %s\n", strerror(-ret)); goto out; }
 	if (raw) {
-		if (fwrite(buf, 1, len, stdout) != (size_t)len) return 1;
-		close(fd);
-		return 0;
+		if (fwrite(buf, 1, (size_t)len, stdout) != (size_t)len)
+			goto out;
+		status = 0;
+		goto out;
 	}
 	for (i = 0; i < len; i++) {
 		if (!(i % 16)) printf("%02x:", offset + i);
 		printf(" %02x", buf[i]);
 		if ((i % 16) == 15 || i == len - 1) printf("\n");
 	}
+	status = 0;
+out:
 	close(fd);
-	return 0;
+	return status;
 }

@@ -289,6 +289,14 @@ static int netlink_oam_socket(void)
 	return fd;
 }
 
+static void secure_zero(void *ptr, size_t len)
+{
+	volatile unsigned char *p = ptr;
+
+	while (len--)
+		*p++ = 0;
+}
+
 static int netlink_oam_send(int fd, unsigned int llid, const uint8_t *data, size_t length)
 {
 	struct sockaddr_nl kernel = {.nl_family = AF_NETLINK};
@@ -303,13 +311,29 @@ static int netlink_oam_send(int fd, unsigned int llid, const uint8_t *data, size
 	if (fd < 0 || length > 1522)
 		return -EINVAL;
 	static unsigned int logged;
-	if (logged < 3) {
+	if (pon_oam_debug && logged < 3) {
 		char dump[512];
-		size_t i, used = 0;
+		size_t i, used = 0, dump_len = length;
+		bool redacted = false;
 
-		for (i = 0; i < length && used + 4 < sizeof(dump); i++)
-			used += snprintf(dump + used, sizeof(dump) - used, "%02x ", data[i]);
-		syslog(LOG_INFO, "OAM netlink tx llid=%u len=%zu data=%s", llid, length, dump);
+		if (length >= 22 && data[17] == 0xfe &&
+		    (data[21] == PON_OAM_CTC_TYPE_AUTH || data[21] == PON_OAM_CTC_TYPE_CHURNING)) {
+			dump_len = data[21] == PON_OAM_CTC_TYPE_AUTH ?
+				PON_OAM_CTC_AUTH_LOID_OFFSET : 24;
+			if (dump_len > length)
+				dump_len = length;
+			redacted = length > dump_len;
+		}
+		dump[0] = '\0';
+		for (i = 0; i < dump_len && used + 4 < sizeof(dump); i++) {
+			int n = snprintf(dump + used, sizeof(dump) - used, "%02x ", data[i]);
+
+			if (n < 0 || (size_t)n >= sizeof(dump) - used)
+				break;
+			used += (size_t)n;
+		}
+		syslog(LOG_INFO, "OAM netlink tx llid=%u len=%zu data=%s%s",
+		       llid, length, dump, redacted ? "[redacted]" : "");
 		logged++;
 	}
 	buffer = calloc(1, total);
@@ -458,7 +482,19 @@ int main(int argc, char **argv)
 	while ((option = getopt_long(argc, argv, "i:n:c:m:s:tjv", options, NULL)) != -1) {
 		switch (option) {
 		case 'i': interface = optarg; break;
-		case 'n': llid = strtoul(optarg, NULL, 10); break;
+		case 'n': {
+			char *end = NULL;
+			unsigned long parsed;
+
+			if (!optarg[0] || optarg[0] == '-' || optarg[0] == '+')
+				return 2;
+			errno = 0;
+			parsed = strtoul(optarg, &end, 10);
+			if (errno || !end || *end || parsed >= PON_OAM_MAX_LLID)
+				return 2;
+			llid = (unsigned int)parsed;
+			break;
+		}
 		case 'c': configuration = optarg; break;
 		case 'm': mpcp = optarg; break;
 		case 's': state_directory = optarg; break;
@@ -514,11 +550,16 @@ int main(int argc, char **argv)
 	lock_fd = open(lock_path, O_CREAT | O_RDWR | O_CLOEXEC, 0600);
 	if (lock_fd < 0 || flock(lock_fd, LOCK_EX | LOCK_NB)) {
 		perror("OAM instance lock");
+		if (lock_fd >= 0)
+			close(lock_fd);
+		secure_zero(&identity, sizeof(identity));
 		return 1;
 	}
 	fd = packet_socket(interface, identity.mac);
 	if (fd < 0) {
 		fprintf(stderr, "OAM interface %s: %s\n", interface, strerror(-fd));
+		close(lock_fd);
+		secure_zero(&identity, sizeof(identity));
 		return 1;
 	}
 	nl_fd = netlink_oam_socket();
@@ -685,8 +726,11 @@ int main(int argc, char **argv)
 		}
 	}
 	pon_oam_reset(&session);
+	secure_zero(&identity, sizeof(identity));
 	pon_event_append(mode, "oam_stop", "daemon exiting");
 	unlink(state_path);
+	if (nl_fd >= 0 && close(nl_fd))
+		syslog(LOG_WARNING, "OAM netlink close: %s", strerror(errno));
 	if (close(fd))
 		syslog(LOG_WARNING, "OAM socket close: %s", strerror(errno));
 	if (close(lock_fd))

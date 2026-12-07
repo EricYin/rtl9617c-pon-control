@@ -13,6 +13,17 @@ const MSK_NAME_IDENTITY: [u8; 16] = [
     0x31, 0x41, 0x59, 0x26, 0x53, 0x58, 0x97, 0x93, 0x31, 0x41, 0x59, 0x26, 0x53, 0x58, 0x97, 0x93,
 ];
 
+pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&lhs, &rhs) in a.iter().zip(b.iter()) {
+        diff |= lhs ^ rhs;
+    }
+    std::hint::black_box(diff) == 0
+}
+
 fn aes_cmac(key: &[u8; 16], message: &[u8]) -> [u8; 16] {
     let mut cmac = <Cmac<Aes128> as Mac>::new_from_slice(key)
         .expect("AES-CMAC-128 accepts a 16-byte key");
@@ -119,5 +130,17 @@ mod tests {
         );
     }
 
-
+    #[test]
+    fn constant_time_eq_checks_all_bytes() {
+        let a = [0x11u8; 16];
+        let mut b = a;
+        assert!(constant_time_eq(&a, &b));
+        b[0] ^= 0x01;
+        assert!(!constant_time_eq(&a, &b));
+        b[0] ^= 0x01;
+        b[15] ^= 0x80;
+        assert!(!constant_time_eq(&a, &b));
+        assert!(!constant_time_eq(&a, &a[..15]));
+        assert!(constant_time_eq(&[], &[]));
+    }
 }

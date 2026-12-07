@@ -22,7 +22,25 @@ enable_datapath() {
 	done
 }
 
+PON_LOCK="/var/lock/pon-init.lock"
+
+pon_lock() {
+	mkdir -p /var/lock 2>/dev/null || true
+	lock "$PON_LOCK"
+}
+
+pon_unlock() {
+	lock -u "$PON_LOCK"
+}
+
+boot() {
+	# Run heavy BOSA/SerDes link init asynchronously during boot so
+	# S25..S99 (uhttpd/LuCI, FTTR, PE offload, LEDs) start without waiting.
+	( /etc/init.d/pon start >/dev/null 2>&1 ) </dev/null &
+}
+
 start_service() {
+	pon_lock
 	pon_stage=device
 	configure_link 2>/var/run/pon-service-error
 	local result=$?
@@ -35,6 +53,7 @@ start_service() {
 		logger -t pon < /var/run/pon-service-error
 		cat /var/run/pon-service-error >&2
 	fi
+	pon_unlock
 	return "$result"
 }
 
@@ -129,7 +148,8 @@ stop_service() {
 	local device=/sys/bus/platform/devices/4f5500000.pon
 	local interface mode rest result=0
 
-	[ -r "$device/serdes" ] || return 0
+	pon_lock
+	[ -r "$device/serdes" ] || { pon_unlock; return 0; }
 	read -r mode rest < "$device/serdes"
 	case "$mode" in
 	mode=gpon|mode=xgpon|mode=xgspon)
@@ -152,6 +172,7 @@ stop_service() {
 		fi
 	done
 	printf 'enabled=0 stage=stop error=%s\n' "$result" > /var/run/pon-service
+	pon_unlock
 	return "$result"
 }
 

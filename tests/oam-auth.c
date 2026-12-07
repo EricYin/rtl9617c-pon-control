@@ -360,14 +360,14 @@ static void test_loid_challenge_and_non_loid_nak(void)
 		assert(output[i] == 0);
 	assert(!memcmp(output + 56, "secret", 6));
 
-	/* Unconfigured LOID (MAC-auth lines) still answers with factory pair. */
+	/* Unconfigured LOID (MAC-auth lines) answers with empty zero-padded fields, never default credentials. */
 	reset_session(&session);
 	input[23] = 0;
 	input[24] = 1;
 	input[25] = PON_OAM_CTC_AUTH_TYPE_LOID;
 	assert(pon_oam_receive(&session, &identity, input, 60, output) == 63);
-	assert(!memcmp(output + 46, "user", 4));
-	assert(!memcmp(output + 54, "password", 8));
+	for (i = PON_OAM_CTC_AUTH_LOID_OFFSET; i < PON_OAM_CTC_AUTH_REPLY_BYTES; i++)
+		assert(output[i] == 0);
 
 	/* Non-LOID challenge returns a 60-byte zero-padded NAK requesting LOID. */
 	input[25] = 3;

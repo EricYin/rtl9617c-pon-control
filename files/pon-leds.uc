@@ -42,10 +42,14 @@ function pattern(name, value) {
 }
 
 function live(status, now) {
-	if (status == null) return false;
-	let process = readfile('/proc/' + status.pid + '/stat');
+	if (type(status) != 'object') return false;
+	let pid = '' + status.pid;
+	if (!match(pid, /^[1-9][0-9]*$/)) return false;
+	let process = readfile('/proc/' + pid + '/stat');
 	if (process == null) return false;
-	let state = split(substr(process, index(process, ') ') + 2), ' ');
+	let pos = index(process, ') ');
+	if (pos < 0) return false;
+	let state = split(substr(process, pos + 2), ' ');
 	let updated = +status.updated_ms - (+status.updated_ms % 10);
 	return state[0] != 'Z' && state[0] != 'X' && state[19] == status.process_start &&
 		now >= updated && now - updated < 5000;
@@ -104,7 +108,14 @@ while (true) {
 		}
 		if (registered) {
 			let text = readfile('/var/run/pon-oam/llid-0.json');
-			let oam = text == null ? null : json(text);
+			let oam = null;
+			if (text != null) {
+				try {
+					oam = json(text);
+				} catch (e) {
+					oam = null;
+				}
+			}
 			if (live(oam, now) && oam.registered && oam.discovery_stable && oam.auth_state == 'accepted') {
 				current = 1;
 			} else {

@@ -2,6 +2,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/file.h>
 #include <time.h>
@@ -45,7 +46,7 @@ static void pon_event_escape(const char *input, char *output, size_t capacity)
 int pon_event_append(const char *mode, const char *event, const char *detail)
 {
 	char line[PON_EVENTS_LINE_BYTES];
-	char old[PON_EVENTS_MAX_BYTES];
+	char *old = NULL;
 	char temporary[64];
 	char escaped[PON_EVENTS_LINE_BYTES / 2];
 	char escaped_mode[64];
@@ -53,7 +54,7 @@ int pon_event_append(const char *mode, const char *event, const char *detail)
 	ssize_t line_length, old_length, written;
 	size_t kept = 0, offset = 0;
 	unsigned int lines = 0;
-	int lock_fd, fd, ret = 0;
+	int lock_fd = -1, fd, ret = 0;
 
 	if (!mode)
 		mode = "unknown";
@@ -67,13 +68,16 @@ int pon_event_append(const char *mode, const char *event, const char *detail)
 		(unsigned long long)pon_wall_ms(), escaped_mode, escaped_event, escaped);
 	if (line_length < 0 || (size_t)line_length >= sizeof(line))
 		return -E2BIG;
+	old = calloc(1, PON_EVENTS_MAX_BYTES);
+	if (!old)
+		return -ENOMEM;
 	lock_fd = open(PON_EVENTS_LOCK, O_CREAT | O_RDWR | O_CLOEXEC, 0600);
 	if (lock_fd >= 0)
 		flock(lock_fd, LOCK_EX);
 	old_length = 0;
 	fd = open(PON_EVENTS_PATH, O_RDONLY | O_CLOEXEC);
 	if (fd >= 0) {
-		old_length = read(fd, old, sizeof(old));
+		old_length = read(fd, old, PON_EVENTS_MAX_BYTES);
 		close(fd);
 		if (old_length < 0)
 			old_length = 0;
@@ -116,6 +120,7 @@ int pon_event_append(const char *mode, const char *event, const char *detail)
 	if (ret)
 		unlink(temporary);
 out:
+	free(old);
 	if (lock_fd >= 0) {
 		flock(lock_fd, LOCK_UN);
 		if (close(lock_fd) && !ret)
@@ -126,13 +131,26 @@ out:
 
 int pon_events_clear(void)
 {
-	int fd = open(PON_EVENTS_PATH, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+	int lock_fd, fd, ret = 0;
 
-	if (fd < 0)
+	lock_fd = open(PON_EVENTS_LOCK, O_CREAT | O_RDWR | O_CLOEXEC, 0600);
+	if (lock_fd < 0)
 		return -errno;
-	if (close(fd))
-		return -EIO;
-	return 0;
+	if (flock(lock_fd, LOCK_EX) < 0) {
+		ret = -errno;
+		close(lock_fd);
+		return ret;
+	}
+	fd = open(PON_EVENTS_PATH, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+	if (fd < 0) {
+		ret = -errno;
+	} else if (close(fd)) {
+		ret = -EIO;
+	}
+	flock(lock_fd, LOCK_UN);
+	if (close(lock_fd) && !ret)
+		ret = -EIO;
+	return ret;
 }
 
 ssize_t pon_events_read(char *output, size_t capacity)

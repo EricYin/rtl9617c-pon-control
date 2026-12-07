@@ -484,30 +484,24 @@ static int receive_auth(struct pon_oam_session *session, const struct pon_oam_id
 	output[21] = PON_OAM_CTC_TYPE_AUTH;
 	output[22] = PON_OAM_CTC_AUTH_REPLY_ACTION;
 	if (auth_type == PON_OAM_CTC_AUTH_TYPE_LOID) {
-		/* The reference ONU always answers the CTC challenge, even with
-		 * nothing provisioned, using the factory LOID "user" and password
-		 * "password" (ref_tx_dump.txt frames 19-21 carry 05 02 00 25 01,
-		 * 24-byte LOID right-aligned to "user", 12-byte password to
-		 * "password").  Staying silent instead leaves the OLT retrying
-		 * the challenge until it reclaims the LLID on its own timer
-		 * (~97 s on Beijing Unicom), so use the factory pair when none
-		 * is configured. */
-		static const char factory_loid[] = "user";
-		static const char factory_password[] = "password";
-		const char *loid = identity->loid_configured ? (const char *)identity->loid : factory_loid;
-		const char *password = identity->loid_configured ? (const char *)identity->password
-								: factory_password;
-
 		oam_dbg("CTC auth reply method=1 configured=%u", identity->loid_configured);
 		/* Reference wire format (captured from the stock ONU):
 		 * 05 02 | size 0x25 | method 1 | LOID 24 right-aligned |
-		 * password 12 right-aligned | one trailing zero = 63 bytes. */
+		 * password 12 right-aligned | one trailing zero = 63 bytes.
+		 * When no LOID is configured, answer with empty (zero-padded) fields
+		 * rather than hardcoded default credentials so MAC-auth OLTs do not
+		 * drop the LLID on challenge timeout while avoiding default logins. */
 		set_be16(output + 23, PON_OAM_CTC_AUTH_BODY_BYTES);
 		output[25] = PON_OAM_CTC_AUTH_TYPE_LOID;
-		identity_field(output + PON_OAM_CTC_AUTH_LOID_OFFSET, PON_OAM_CTC_LOID_BYTES, (const uint8_t *)loid,
-			       identity->loid_configured ? sizeof(identity->loid) : sizeof(factory_loid) - 1);
-		identity_field(output + PON_OAM_CTC_AUTH_PASSWORD_OFFSET, PON_OAM_CTC_PASSWORD_BYTES, (const uint8_t *)password,
-			       identity->loid_configured ? sizeof(identity->password) : sizeof(factory_password) - 1);
+		if (identity->loid_configured) {
+			identity_field(output + PON_OAM_CTC_AUTH_LOID_OFFSET, PON_OAM_CTC_LOID_BYTES,
+				       identity->loid, sizeof(identity->loid));
+			identity_field(output + PON_OAM_CTC_AUTH_PASSWORD_OFFSET, PON_OAM_CTC_PASSWORD_BYTES,
+				       identity->password, sizeof(identity->password));
+		} else {
+			memset(output + PON_OAM_CTC_AUTH_LOID_OFFSET, 0, PON_OAM_CTC_LOID_BYTES);
+			memset(output + PON_OAM_CTC_AUTH_PASSWORD_OFFSET, 0, PON_OAM_CTC_PASSWORD_BYTES);
+		}
 		output[PON_OAM_CTC_AUTH_REPLY_BYTES - 1] = 0;
 		return PON_OAM_CTC_AUTH_REPLY_BYTES;
 	}

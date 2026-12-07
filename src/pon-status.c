@@ -124,12 +124,16 @@ static void print_document(const char *text, ssize_t length)
 
 static void print_llids(const struct llid_document *documents, unsigned int count)
 {
-	char data[PON_STATUS_DOCUMENT_BYTES] = {};
+	char *data = calloc(1, PON_STATUS_DOCUMENT_BYTES);
 	unsigned int index;
 
 	fputs("[", stdout);
+	if (!data) {
+		fputs("]", stdout);
+		return;
+	}
 	for (index = 0; index < count; index++) {
-		ssize_t length = read_document(documents[index].path, data, sizeof(data));
+		ssize_t length = read_document(documents[index].path, data, PON_STATUS_DOCUMENT_BYTES);
 
 		if (index)
 			fputc(',', stdout);
@@ -139,6 +143,7 @@ static void print_llids(const struct llid_document *documents, unsigned int coun
 		}
 		print_document(data, length);
 	}
+	free(data);
 	fputs("]", stdout);
 }
 
@@ -181,12 +186,17 @@ static void print_string_or_null(const char *text)
 
 static void print_events_array(void)
 {
-	char data[PON_EVENTS_MAX_BYTES], *line, *save = NULL;
+	char *data = calloc(1, PON_EVENTS_MAX_BYTES);
+	char *line, *save = NULL;
 	unsigned int count = 0;
-
-	ssize_t length = pon_events_read(data, sizeof(data));
+	ssize_t length;
 
 	fputs("[", stdout);
+	if (!data) {
+		fputs("]", stdout);
+		return;
+	}
+	length = pon_events_read(data, PON_EVENTS_MAX_BYTES);
 	if (length > 0) {
 		for (line = strtok_r(data, "\n", &save); line; line = strtok_r(NULL, "\n", &save)) {
 			size_t line_length = strlen(line);
@@ -200,6 +210,7 @@ static void print_events_array(void)
 				break;
 		}
 	}
+	free(data);
 	fputs("]", stdout);
 }
 
@@ -410,12 +421,22 @@ static void usage(void)
 		"       pon-status --event <name> [detail]\n");
 }
 
+struct status_buffers {
+	struct llid_document documents[PON_STATUS_LLIDS];
+	char mode[32];
+	char state[1024];
+	char led[512];
+	char serdes[512];
+	char mpcp[512];
+	char activation[512];
+	char mac[1024];
+	char identity[PON_STATUS_DOCUMENT_BYTES];
+	char omci[PON_STATUS_DOCUMENT_BYTES];
+};
+
 int main(int argc, char **argv)
 {
-	struct llid_document documents[PON_STATUS_LLIDS];
-	char mode[32] = "unknown", state[1024] = {}, led[512] = {}, serdes[512] = {};
-	char mpcp[512] = {}, activation[512] = {}, mac[1024] = {};
-	char identity[PON_STATUS_DOCUMENT_BYTES] = {}, omci[PON_STATUS_DOCUMENT_BYTES] = {};
+	struct status_buffers *buf;
 	unsigned int llid_count;
 	ssize_t identity_length, omci_length;
 	bool text = false;
@@ -437,10 +458,13 @@ int main(int argc, char **argv)
 		} else if (!strcmp(argv[index], "--text")) {
 			text = true;
 		} else if (!strcmp(argv[index], "--events")) {
-			char data[PON_EVENTS_MAX_BYTES];
+			char *data = calloc(1, PON_EVENTS_MAX_BYTES);
 
-			if (pon_events_read(data, sizeof(data)) > 0)
+			if (!data)
+				return 1;
+			if (pon_events_read(data, PON_EVENTS_MAX_BYTES) > 0)
 				fputs(data, stdout);
+			free(data);
 			return 0;
 		} else if (!strcmp(argv[index], "--clear-events")) {
 			if (pon_events_clear())
@@ -452,54 +476,60 @@ int main(int argc, char **argv)
 			return 2;
 		}
 	}
-	read_mode(mode, sizeof(mode));
-	read_attribute("state", state, sizeof(state));
-	read_attribute("led_state", led, sizeof(led));
-	read_attribute("serdes", serdes, sizeof(serdes));
-	read_attribute("mpcp", mpcp, sizeof(mpcp));
-	read_attribute("activation", activation, sizeof(activation));
-	read_attribute("mac", mac, sizeof(mac));
-	identity_length = read_document(PON_IDENTITY_STATUS, identity, sizeof(identity));
-	omci_length = read_document(PON_OMCI_STATUS_JSON, omci, sizeof(omci));
-	llid_count = collect_llids(documents, PON_STATUS_LLIDS);
+	buf = calloc(1, sizeof(*buf));
+	if (!buf)
+		return 1;
+	snprintf(buf->mode, sizeof(buf->mode), "unknown");
+	read_mode(buf->mode, sizeof(buf->mode));
+	read_attribute("state", buf->state, sizeof(buf->state));
+	read_attribute("led_state", buf->led, sizeof(buf->led));
+	read_attribute("serdes", buf->serdes, sizeof(buf->serdes));
+	read_attribute("mpcp", buf->mpcp, sizeof(buf->mpcp));
+	read_attribute("activation", buf->activation, sizeof(buf->activation));
+	read_attribute("mac", buf->mac, sizeof(buf->mac));
+	identity_length = read_document(PON_IDENTITY_STATUS, buf->identity, sizeof(buf->identity));
+	omci_length = read_document(PON_OMCI_STATUS_JSON, buf->omci, sizeof(buf->omci));
+	llid_count = collect_llids(buf->documents, PON_STATUS_LLIDS);
 	if (text) {
 		printf("mode=%s\nstate=%s\nled_state=%s\nllid_count=%u\n",
-		       mode, state, led, llid_count);
-		printf("identity=%s\n", identity_length > 0 ? identity : "null");
-		printf("omci=%s\n", omci_length > 0 ? omci : "null");
+		       buf->mode, buf->state, buf->led, llid_count);
+		printf("identity=%s\n", identity_length > 0 ? buf->identity : "null");
+		printf("omci=%s\n", omci_length > 0 ? buf->omci : "null");
+		free(buf);
 		return 0;
 	}
 	printf("{\"ts_ms\":%llu,\"mode\":\"%s\",\"driver\":{",
-	       (unsigned long long)pon_wall_ms(), mode);
+	       (unsigned long long)pon_wall_ms(), buf->mode);
 	fputs("\"state\":", stdout);
-	print_string_or_null(state);
+	print_string_or_null(buf->state);
 	fputs(",\"led_state\":", stdout);
-	print_string_or_null(led);
+	print_string_or_null(buf->led);
 	fputs(",\"serdes\":", stdout);
-	print_string_or_null(serdes);
+	print_string_or_null(buf->serdes);
 	fputs(",\"mpcp\":", stdout);
-	print_string_or_null(mpcp);
+	print_string_or_null(buf->mpcp);
 	fputs(",\"activation\":", stdout);
-	print_string_or_null(activation);
+	print_string_or_null(buf->activation);
 	fputs(",\"mac\":", stdout);
-	print_string_or_null(mac);
+	print_string_or_null(buf->mac);
 	fputs("},", stdout);
 	fputs("\"summary\":", stdout);
-	print_summary(mode, mpcp, mac, activation, omci);
+	print_summary(buf->mode, buf->mpcp, buf->mac, buf->activation, buf->omci);
 	fputs(",", stdout);
-	if (!strncmp(mode, "epon", 4)) {
+	if (!strncmp(buf->mode, "epon", 4)) {
 		printf("\"epon\":{\"llid_count\":%u,\"llids\":", llid_count);
-		print_llids(documents, llid_count);
+		print_llids(buf->documents, llid_count);
 		fputs("},\"itu\":null,", stdout);
 	} else {
 		fputs("\"epon\":null,\"itu\":{\"identity\":", stdout);
-		print_document(identity, identity_length);
+		print_document(buf->identity, identity_length);
 		fputs(",\"omci\":", stdout);
-		print_document(omci, omci_length);
+		print_document(buf->omci, omci_length);
 		fputs("},", stdout);
 	}
 	fputs("\"events\":", stdout);
 	print_events_array();
 	printf(",\"events_path\":\"%s\"}\n", PON_EVENTS_PATH);
+	free(buf);
 	return 0;
 }
