@@ -146,6 +146,33 @@ static void check_port_vlan_get_set(void)
 	len = pon_oam_receive(&session, &identity, input, 60, output);
 	assert(len == 60 && output[21] == 2);
 	assert(!memcmp(output + 22, "\x36\x00\x01\x01\x01\xc7\x00\x21\x01\x00\x00", 11));
+
+	/* 0x37 port object with leading 0x00000002 (PonWRT/ZTE style) is also accepted. */
+	{
+		static const uint8_t get_p2_zero_type[] = {
+			0x11, 0x11, 0x11, 1,
+			0x37, 0x00, 0x01, 0x04, 0x00, 0x00, 0x00, 0x02,
+			0xc7, 0x00, 0x21, 0x00
+		};
+
+		init_ctc_frame(input, get_p2_zero_type, sizeof(get_p2_zero_type));
+		len = pon_oam_receive(&session, &identity, input, 60, output);
+		assert(len == 60 && output[21] == 2);
+		assert(!memcmp(output + 22, "\x37\x00\x01\x04\x00\x00\x00\x02\xc7\x00\x21\x01\x00\x00", 14));
+	}
+
+	/* Carrier/vendor extended SET 0xC7/0x8024 (size=3) is acknowledged with 0x80. */
+	{
+		static const uint8_t set_c7_8024[] = {
+			0x11, 0x11, 0x11, 3,
+			0xc7, 0x80, 0x24, 0x03, 0x11, 0x22, 0x33, 0x00
+		};
+
+		init_ctc_frame(input, set_c7_8024, sizeof(set_c7_8024));
+		len = pon_oam_receive(&session, &identity, input, 60, output);
+		assert(len == 60 && output[21] == 4);
+		assert(!memcmp(output + 22, "\xc7\x80\x24\x80\x00", 5));
+	}
 }
 
 int main(void)

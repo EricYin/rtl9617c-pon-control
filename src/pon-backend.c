@@ -35,7 +35,7 @@ static bool port_object_index(const struct pon_oam_request *request, unsigned in
 		*port = object[4];
 		return true;
 	}
-	if (request->object_size == 8 && object[4] == 1 && !object[5]) {
+	if (request->object_size == 8 && (object[4] == 1 || object[4] == 0) && !object[5]) {
 		*port = (unsigned int)object[6] << 8 | object[7];
 		return true;
 	}
@@ -486,6 +486,8 @@ static uint8_t parameter_set(void *context, const struct pon_oam_request *reques
 		return vlan_set(backend, request, value, size);
 	if (branch == 0xc7 && (leaf == 0x41 || leaf == 0x42 || leaf == 0x43 || leaf == 0x45))
 		return 0x80; /* Multicast VLAN/switch rules are accepted by the HGU. */
+	if (branch == 0xc7 && leaf == 0x8024)
+		return 0x80; /* Carrier/vendor extended ONU provisioning attribute. */
 	if (branch == 0xc7 && (leaf == 0x12 || leaf == 0x13 || leaf == 0x16) && size == 1)
 		return 0x80; /* Ethernet pause / policer / downstream rate limit. */
 	if (branch == 0xc7 && (leaf == 0x17 || leaf == 0x18) && size == 4)

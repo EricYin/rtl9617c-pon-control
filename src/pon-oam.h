@@ -21,6 +21,13 @@ extern bool pon_oam_debug;
 #define PON_OAM_CTC_TYPE_SET 3
 #define PON_OAM_CTC_TYPE_AUTH 5
 #define PON_OAM_CTC_TYPE_CHURNING 9
+#define PON_OAM_CTC_TYPE_DBA 0x0a
+#define PON_OAM_CTC_DBA_GET_REQ 0
+#define PON_OAM_CTC_DBA_GET_RESP 1
+#define PON_OAM_CTC_DBA_SET_REQ 2
+#define PON_OAM_CTC_DBA_SET_RESP 3
+#define PON_OAM_CTC_DBA_MAX_SETS 3
+#define PON_OAM_MAC_AUTH_SETTLE_MS 5000
 #define PON_OAM_CTC_AUTH_CHALLENGE 1
 #define PON_OAM_CTC_AUTH_ACCEPT 3
 #define PON_OAM_CTC_AUTH_REJECT 4
@@ -94,6 +101,7 @@ enum pon_oam_auth_source {
 	PON_AUTH_SOURCE_NONE,
 	PON_AUTH_SOURCE_CTC_RESULT,
 	PON_AUTH_SOURCE_CTC_SET_PROGRESS,
+	PON_AUTH_SOURCE_MAC_DISCOVERY,
 };
 
 struct pon_oam_session {
@@ -119,6 +127,7 @@ struct pon_oam_session {
 	 * negotiation only and never subscriber authentication. */
 	bool extension_negotiated;
 	uint64_t last_information_ms;
+	uint64_t discovery_stable_boot_ms;
 	/* Stock ctc_oam.c also accepts three eligible SET attributes while
 	 * no explicit verdict is present (FUN_00419338 @0x41968c).
 	 * Keep that local decision distinct from a type-5 OLT result. */
@@ -134,6 +143,9 @@ struct pon_oam_session {
 	uint8_t key[9];
 	uint8_t key_length;
 	uint8_t key_index;
+	uint8_t dba_sets;
+	uint8_t dba_report[PON_OAM_CTC_DBA_MAX_SETS];
+	uint16_t dba_thresholds[PON_OAM_CTC_DBA_MAX_SETS][8];
 	enum pon_oam_auth auth;
 	uint8_t auth_failure;
 	/* Last non-zero CTC rejection reason, preserved across pon_oam_reset()
@@ -153,6 +165,9 @@ void pon_oam_reset(struct pon_oam_session *session);
 bool pon_oam_discovery_complete(const struct pon_oam_session *session);
 uint16_t pon_oam_flags(const struct pon_oam_session *session);
 uint64_t pon_oam_auth_duration_ms(const struct pon_oam_session *session, uint64_t now_ms);
+const char *pon_oam_auth_mode(const struct pon_oam_session *session, bool loid_configured);
+bool pon_oam_poll_mac_auth(struct pon_oam_session *session, const struct pon_oam_identity *identity,
+			   uint64_t now_boot_ms);
 size_t pon_oam_information(struct pon_oam_session *session, const struct pon_oam_identity *identity,
 			   uint8_t output[PON_OAM_FRAME_MAX]);
 void pon_oam_information_sent(struct pon_oam_session *session, const uint8_t *frame);

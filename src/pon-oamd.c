@@ -69,20 +69,6 @@ static const char *auth_name(enum pon_oam_auth auth)
 	return auth <= PON_AUTH_REJECTED ? names[auth] : "unknown";
 }
 
-static const char *auth_mode_name(const struct pon_oam_session *session, bool loid_configured)
-{
-	/* Explicit type-5 verdict proves OLT-enforced LOID authentication. */
-	if (session->auth_result_seen)
-		return "loid";
-	/* Three CTC SET attributes without type-5 verdict is MAC-mode provisioning. */
-	if (session->auth_source == PON_AUTH_SOURCE_CTC_SET_PROGRESS)
-		return "mac";
-	/* Pending challenge or configured LOID awaits a LOID verdict. */
-	if (session->auth == PON_AUTH_CHALLENGE || loid_configured)
-		return "loid";
-	return "none";
-}
-
 static const char *discovery_name(const struct pon_oam_session *session)
 {
 	if (!session->have_peer)
@@ -383,7 +369,11 @@ static int publish_status(const char *path, const struct pon_oam_session *sessio
 			 unsigned int receive_errors, bool loid_configured, uint64_t auth_result_ms,
 			 const char *starttime, int management_error, const char *mode)
 {
-	static const char *const auth_sources[] = {"none", "ctc-result", "ctc-set-progress"};
+	static const char *const auth_sources[] = {
+		"none", "ctc-result", "ctc-set-progress", "mac-discovery"
+	};
+	const char *auth_source = session->auth_source <= PON_AUTH_SOURCE_MAC_DISCOVERY
+		? auth_sources[session->auth_source] : "unknown";
 	const char *discovery = discovery_name(session);
 	uint64_t duration_ms = pon_oam_auth_duration_ms(session, boot_ms());
 	char temporary[PON_OAM_TEMPORARY_PATH_BYTES];
@@ -428,8 +418,8 @@ static int publish_status(const char *path, const struct pon_oam_session *sessio
 		session->auth_challenges, session->auth_results,
 		session->auth_successes, session->auth_failures, (unsigned long long)auth_result_ms,
 		session->auth_succeeded ? "true" : "false",
-		(unsigned long long)session->auth_success_ms, auth_sources[session->auth_source],
-		auth_mode_name(session, loid_configured),
+		(unsigned long long)session->auth_success_ms, auth_source,
+		pon_oam_auth_mode(session, loid_configured),
 		session->auth_set_attributes, session->auth_result_seen ? "true" : "false",
 		(unsigned long long)duration_ms, (unsigned long long)(duration_ms / 1000),
 		session->last_type5_code,
@@ -629,6 +619,10 @@ int main(int argc, char **argv)
 			else
 				send_errors++;
 			next_information = now + PON_OAM_INFORMATION_INTERVAL_MS;
+		}
+		if (online && pon_oam_poll_mac_auth(&session, &identity, now)) {
+			pon_event_append(mode, "auth_state", auth_name(session.auth));
+			next_status = 0;
 		}
 		if (now >= next_status) {
 			ret = publish_status(state_path, &session, llid, link_error, online, send_errors,

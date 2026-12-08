@@ -102,6 +102,17 @@ int main(void)
 	assert(!strcmp(def.software_version, "V6.05.1001"));
 	assert(def.omcc_version == 0xb0);
 
+	/* 5b) PT1570-H10-CU board fallback matches stock CU firmware identity. */
+	remove_file(sysfs_dir, "factory_serial_number");
+	write_file(board_dir, "board_name", "youhua,pt1570-h10-cu-2p5g\n");
+	pon_load_identity_defaults(sysfs_dir, board_path, "0.11.0", &def);
+	assert(!strcmp(def.vendor_id, "YHTC"));
+	assert(!strcmp(def.oam_model, "1570"));
+	assert(!strcmp(def.equipment_id, "PT1570-H10-C"));
+	assert(!strcmp(def.hardware_version, "V21.13.22"));
+	assert(!strcmp(def.software_version, "3.04.15722U01"));
+	assert(def.omcc_version == 0xb0);
+
 	/* 6) Unknown board with empty factory falls back to safe non-zero ASCII defaults. */
 	remove_file(sysfs_dir, "factory_serial_number");
 	write_file(board_dir, "board_name", "vendor,unknown-board\n");

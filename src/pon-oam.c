@@ -82,9 +82,16 @@ void pon_oam_reset(struct pon_oam_session *session)
 	session->extension_quiet = false;
 	session->extension_negotiated = false;
 	session->last_information_ms = 0;
+	session->discovery_stable_boot_ms = 0;
 	session->extension_version = PON_OAM_CTC_EXT_VERSION_DEFAULT;
 	memset(session->key, 0, sizeof(session->key));
 	session->key_length = 0;
+	session->dba_sets = 1;
+	memset(session->dba_report, 0, sizeof(session->dba_report));
+	memset(session->dba_thresholds, 0, sizeof(session->dba_thresholds));
+	session->dba_report[0] = 0xff;
+	for (size_t q = 0; q < 8; q++)
+		session->dba_thresholds[0][q] = 0xffff;
 	session->extension_oui[0] = 0x00;
 	session->extension_oui[1] = 0x0d;
 	session->extension_oui[2] = 0xb6;
@@ -315,6 +322,15 @@ static int receive_information(struct pon_oam_session *session, const uint8_t *i
 	else if (!(was_stable && peer_stable && !header_changed))
 		session->local_echoed = false;
 	session->peer_flags = peer_flags;
+	if (pon_oam_discovery_complete(session)) {
+		if (!session->discovery_stable_boot_ms) {
+			uint64_t boot = oam_boot_ms();
+
+			session->discovery_stable_boot_ms = boot ? boot : 1;
+		}
+	} else {
+		session->discovery_stable_boot_ms = 0;
+	}
 	if (extension) {
 		unsigned int version = 0, extended = 0;
 
@@ -410,17 +426,71 @@ static void auth_accept(struct pon_oam_session *session, enum pon_oam_auth_sourc
 	session->auth_successes++;
 }
 
+const char *pon_oam_auth_mode(const struct pon_oam_session *session, bool loid_configured)
+{
+	/* Explicit type-5 verdict proves OLT-enforced LOID authentication. */
+	if (session->auth_result_seen)
+		return "loid";
+	/* CTC SET provisioning or settled quiet discovery without a type-5
+	 * verdict is MAC-mode authentication (matches stock eponoamd
+	 * auth_mode == 3 even if the OLT sent probing 05 01 challenges). */
+	if (session->auth_source == PON_AUTH_SOURCE_CTC_SET_PROGRESS ||
+	    session->auth_source == PON_AUTH_SOURCE_MAC_DISCOVERY)
+		return "mac";
+	/* Pending challenge or configured LOID awaits a LOID verdict. */
+	if (session->auth == PON_AUTH_CHALLENGE || loid_configured)
+		return "loid";
+	return "none";
+}
+
+/* Pure MAC-auth OLTs may send zero or fewer than three CTC SET attributes and
+ * never emit a CTC type-5 verdict.  Accept MAC-mode discovery only after IEEE
+ * 802.3ah discovery stays stable for PON_OAM_MAC_AUTH_SETTLE_MS with no LOID
+ * configured and zero type-5 activity, preventing premature green flashes on
+ * LOID-authenticated lines before the OLT sends its type-5 challenge. */
+bool pon_oam_poll_mac_auth(struct pon_oam_session *session,
+			   const struct pon_oam_identity *identity,
+			   uint64_t now_boot_ms)
+{
+	if (!session || !identity)
+		return false;
+	if (session->auth != PON_AUTH_WAITING)
+		return false;
+	if (identity->loid_configured)
+		return false;
+	if (session->auth_result_seen || session->auth_challenges || session->auth_results)
+		return false;
+	if (!pon_oam_discovery_complete(session) || !session->discovery_stable_boot_ms)
+		return false;
+	if (now_boot_ms < session->discovery_stable_boot_ms ||
+	    now_boot_ms - session->discovery_stable_boot_ms < PON_OAM_MAC_AUTH_SETTLE_MS)
+		return false;
+	auth_accept(session, PON_AUTH_SOURCE_MAC_DISCOVERY);
+	return true;
+}
+
 static void auth_set_progress(struct pon_oam_session *session, uint8_t branch)
 {
-	/* Stock FUN_00419338 @0x41968c..0x419790: selector branches 36/37
-	 * do not count. Three bounded attributes from 07/09/c7/c9 complete
-	 * the pending state before handler lookup, even for unsupported leaves.
-	 * FUN_0041651c disables this path after an explicit accept/reject. */
-	if (session->auth_result_seen || session->auth_source == PON_AUTH_SOURCE_CTC_SET_PROGRESS ||
+	/* Stock eponoamd (0x418728..0x4187d0, 0x415648..0x415750): selector
+	 * branches 36/37 do not count.  Three bounded attributes from
+	 * 07/09/c7/c9 complete the pending state as MAC mode whenever no
+	 * explicit type-5 accept/reject verdict has arrived (auth_mode_state
+	 * 0x48b670 == 0).  Note that stock eponoamd intentionally does NOT
+	 * lock out 3-SET progress on 05 01 challenges because real MAC-auth
+	 * OLTs frequently send probing 05 01 frames with no 05 03/05 04 before
+	 * or during CTC SET provisioning. */
+	if (session->auth_result_seen ||
+	    session->auth == PON_AUTH_REJECTED ||
+	    session->auth_source == PON_AUTH_SOURCE_CTC_SET_PROGRESS ||
 	    (branch != 7 && branch != 9 && branch != 0xc7 && branch != 0xc9))
 		return;
-	if (++session->auth_set_attributes == 3)
-		auth_accept(session, PON_AUTH_SOURCE_CTC_SET_PROGRESS);
+	if (++session->auth_set_attributes == 3) {
+		if (session->auth == PON_AUTH_ACCEPTED &&
+		    session->auth_source == PON_AUTH_SOURCE_MAC_DISCOVERY)
+			session->auth_source = PON_AUTH_SOURCE_CTC_SET_PROGRESS;
+		else
+			auth_accept(session, PON_AUTH_SOURCE_CTC_SET_PROGRESS);
+	}
 }
 
 static int receive_auth(struct pon_oam_session *session, const struct pon_oam_identity *identity,
@@ -439,10 +509,25 @@ static int receive_auth(struct pon_oam_session *session, const struct pon_oam_id
 	    size > length - 25)
 		return -EMSGSIZE;
 	if (code == PON_OAM_CTC_AUTH_ACCEPT) {
-		/* Stock FUN_00419c5c accepts any bounded code-3 body. */
+		/* Stock FUN_00419c5c accepts any bounded code-3 body.  If a
+		 * provisional MAC-mode accept fired earlier, upgrade the
+		 * source to CTC_RESULT without double-counting auth_successes. */
+		bool was_provisional = session->auth == PON_AUTH_ACCEPTED &&
+			!session->auth_result_seen;
+
 		session->auth_result_seen = true;
 		session->auth_set_attributes = 0;
-		auth_accept(session, PON_AUTH_SOURCE_CTC_RESULT);
+		if (was_provisional) {
+			session->auth_failure = 0;
+			session->last_auth_failure = 0;
+			session->last_auth_failure_ms = 0;
+			session->auth_succeeded = true;
+			session->auth_source = PON_AUTH_SOURCE_CTC_RESULT;
+			session->auth_success_boot_ms = oam_boot_ms();
+			session->auth_success_ms = oam_ms();
+		} else {
+			auth_accept(session, PON_AUTH_SOURCE_CTC_RESULT);
+		}
 		session->last_type5_code = PON_OAM_CTC_AUTH_ACCEPT;
 		session->last_type5_ms = oam_ms();
 		session->auth_results++;
@@ -451,6 +536,9 @@ static int receive_auth(struct pon_oam_session *session, const struct pon_oam_id
 	if (code == PON_OAM_CTC_AUTH_REJECT) {
 		if (size < 1)
 			return -EPROTO;
+		if (!session->auth_result_seen && session->auth_succeeded &&
+		    session->auth_successes > 0)
+			session->auth_successes--;
 		session->auth_result_seen = true;
 		session->auth_source = PON_AUTH_SOURCE_CTC_RESULT;
 		session->auth_set_attributes = 0;
@@ -472,11 +560,25 @@ static int receive_auth(struct pon_oam_session *session, const struct pon_oam_id
 	if (code != PON_OAM_CTC_AUTH_CHALLENGE || size < 1)
 		return -EPROTO;
 	auth_type = size == PON_OAM_CTC_AUTH_IMPLICIT_TYPE1 ? PON_OAM_CTC_AUTH_TYPE_LOID : input[25];
-	/* Stock challenge handling sends a reply without overwriting the
-	 * last authentication result. Keep a pending challenge observable. */
-	if (!session->auth_result_seen && !session->auth_succeeded) {
-		session->auth = PON_AUTH_CHALLENGE;
-		session->auth_failure = 0;
+	/* Stock challenge handling (0x418d60) replies without overwriting an
+	 * explicit type-5 result or active CTC 3-SET provisioning (some
+	 * MAC-auth OLTs send probing 05 01 frames alongside CTC SETs and never
+	 * emit 05 03/05 04).  Only revoke a quiet MAC_DISCOVERY fallback (no
+	 * 3-SET provisioning yet) so a slow LOID OLT is never masked. */
+	if (!session->auth_result_seen) {
+		if (session->auth_source == PON_AUTH_SOURCE_MAC_DISCOVERY &&
+		    session->auth_succeeded) {
+			if (session->auth_successes > 0)
+				session->auth_successes--;
+			session->auth_succeeded = false;
+			session->auth_source = PON_AUTH_SOURCE_NONE;
+			session->auth_success_ms = 0;
+			session->auth_success_boot_ms = 0;
+		}
+		if (!session->auth_succeeded) {
+			session->auth = PON_AUTH_CHALLENGE;
+			session->auth_failure = 0;
+		}
 	}
 	session->auth_challenges++;
 	session->last_type5_code = PON_OAM_CTC_AUTH_CHALLENGE;
@@ -630,7 +732,12 @@ static int receive_variables(struct pon_oam_session *session,
 			}
 			if (request.branch == 0xc7 && request.leaf == 1) {
 				data = onu;
-				size = session->extension_version == 0x30 ? sizeof(onu) : 38;
+				/* Stock eponoamd onuSn_get (0x41e1bc..0x41e220) appends
+				 * the 16-byte Equipment ID (54 bytes total) for CTC 3.0
+				 * (0x30) and extended provincial versions 0xc4 and 0xc5. */
+				size = (session->extension_version == 0x30 ||
+					session->extension_version == 0xc4 ||
+					session->extension_version == 0xc5) ? sizeof(onu) : 38;
 			} else if (request.branch == 0xc7 && request.leaf == 3) {
 				/* Stock chipset descriptor: vendor 0x0479, RTL9607 family
 				 * 0x960701, CTC revision bytes 09/08, silicon revision 0. */
@@ -692,6 +799,83 @@ static int receive_churning(struct pon_oam_session *session, const struct pon_oa
 	return 60;
 }
 
+static size_t encode_dba_sets(const struct pon_oam_session *session, uint8_t *output, size_t offset)
+{
+	uint8_t s, q;
+
+	output[offset++] = (uint8_t)(session->dba_sets + 1);
+	for (s = 0; s < session->dba_sets && s < PON_OAM_CTC_DBA_MAX_SETS; s++) {
+		uint8_t report = session->dba_report[s];
+
+		output[offset++] = report;
+		for (q = 0; q < 8; q++) {
+			if ((report >> q) & 1) {
+				set_be16(output + offset, session->dba_thresholds[s][q]);
+				offset += 2;
+			}
+		}
+	}
+	return offset;
+}
+
+/* CTC 2.1/3.0 extended opcode 0x0A (DBA queue-set report thresholds), matching
+ * stock eponoamd 0x41a628 / 0x417204 / 0x416b8c. */
+static int receive_dba(struct pon_oam_session *session, const uint8_t *input,
+		       size_t length, uint8_t *output)
+{
+	uint8_t code;
+	size_t offset = 23;
+
+	if (length < 23)
+		return -EMSGSIZE;
+	code = input[22];
+	output[21] = PON_OAM_CTC_TYPE_DBA;
+	if (code == PON_OAM_CTC_DBA_GET_REQ) {
+		output[22] = PON_OAM_CTC_DBA_GET_RESP;
+		offset = encode_dba_sets(session, output, 23);
+		return offset < 60 ? 60 : (int)offset;
+	}
+	if (code == PON_OAM_CTC_DBA_SET_REQ) {
+		uint8_t wire_sets, num_sets, s, q;
+		uint8_t report[PON_OAM_CTC_DBA_MAX_SETS] = {};
+		uint16_t thresholds[PON_OAM_CTC_DBA_MAX_SETS][8] = {};
+		size_t pos = 24;
+
+		if (length < 24)
+			return -EMSGSIZE;
+		wire_sets = input[23];
+		if (wire_sets < 2 || wire_sets > PON_OAM_CTC_DBA_MAX_SETS + 1)
+			return -EPROTO;
+		num_sets = (uint8_t)(wire_sets - 1);
+		for (s = 0; s < num_sets; s++) {
+			size_t need = 0;
+
+			if (pos >= length)
+				return -EMSGSIZE;
+			report[s] = input[pos++];
+			for (q = 0; q < 8; q++)
+				if ((report[s] >> q) & 1)
+					need += 2;
+			if (pos + need > length)
+				return -EMSGSIZE;
+			for (q = 0; q < 8; q++) {
+				if ((report[s] >> q) & 1) {
+					thresholds[s][q] = be16(input + pos);
+					pos += 2;
+				}
+			}
+		}
+		session->dba_sets = num_sets;
+		memcpy(session->dba_report, report, sizeof(report));
+		memcpy(session->dba_thresholds, thresholds, sizeof(thresholds));
+		output[22] = PON_OAM_CTC_DBA_SET_RESP;
+		output[23] = 1; /* Set ACK */
+		offset = encode_dba_sets(session, output, 24);
+		return offset < 60 ? 60 : (int)offset;
+	}
+	return -EPROTO;
+}
+
 int pon_oam_receive(struct pon_oam_session *session, const struct pon_oam_identity *identity,
 		    const uint8_t *input, size_t length, uint8_t output[PON_OAM_FRAME_MAX])
 {
@@ -702,6 +886,8 @@ int pon_oam_receive(struct pon_oam_session *session, const struct pon_oam_identi
 	session->rx_frames++;
 	if (!input[17]) {
 		ret = receive_information(session, input, length);
+		if (ret >= 0)
+			(void)pon_oam_poll_mac_auth(session, identity, oam_boot_ms());
 		return ret < 0 ? ret : PON_OAM_HANDLED;
 	}
 	if (input[17] != 0xfe)
@@ -710,7 +896,8 @@ int pon_oam_receive(struct pon_oam_session *session, const struct pon_oam_identi
 		return -EMSGSIZE;
 	if (!ctc_oui(input + 18) ||
 	    (input[21] != PON_OAM_CTC_TYPE_GET && input[21] != PON_OAM_CTC_TYPE_SET &&
-	     input[21] != PON_OAM_CTC_TYPE_AUTH && input[21] != PON_OAM_CTC_TYPE_CHURNING))
+	     input[21] != PON_OAM_CTC_TYPE_AUTH && input[21] != PON_OAM_CTC_TYPE_CHURNING &&
+	     input[21] != PON_OAM_CTC_TYPE_DBA))
 		return PON_OAM_IGNORED;
 	/* OLT may issue CTC variable/auth requests while the IEEE discovery
 	 * session is still settling; responding keeps the CTC session alive. */
@@ -720,6 +907,8 @@ int pon_oam_receive(struct pon_oam_session *session, const struct pon_oam_identi
 		ret = receive_auth(session, identity, input, length, output);
 	else if (input[21] == PON_OAM_CTC_TYPE_CHURNING)
 		ret = receive_churning(session, identity, input, length, output);
+	else if (input[21] == PON_OAM_CTC_TYPE_DBA)
+		ret = receive_dba(session, input, length, output);
 	else if (input[21] == PON_OAM_CTC_TYPE_GET)
 		ret = receive_variables(session, identity, input, length, output, false);
 	else
@@ -728,12 +917,14 @@ int pon_oam_receive(struct pon_oam_session *session, const struct pon_oam_identi
 		session->extension_selected = true;
 		memcpy(session->extension_oui, input + 18, 3);
 	}
-	/* GET/SET traffic is provisioning evidence only.  Information
+	/* GET/SET/DBA traffic is provisioning evidence only.  Information
 	 * OUI/version negotiation is separate; only an explicit type-5
-	 * confirmation updates the authentication result.  Neither proves
-	 * end-to-end PPPoE authorisation or an OLT policy. */
+	 * confirmation updates the LOID authentication result. */
 	if (ret > PON_OAM_IGNORED && (input[21] == PON_OAM_CTC_TYPE_GET ||
-					      input[21] == PON_OAM_CTC_TYPE_SET))
+				      input[21] == PON_OAM_CTC_TYPE_SET ||
+				      input[21] == PON_OAM_CTC_TYPE_DBA))
 		session->provisioning_seen = true;
+	if (ret > PON_OAM_IGNORED)
+		(void)pon_oam_poll_mac_auth(session, identity, oam_boot_ms());
 	return ret;
 }

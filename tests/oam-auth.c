@@ -589,6 +589,246 @@ static void test_initial_eval_revision_and_ctc_extensions(void)
 	assert(len >= 79 && local_info[50] == 0xfe && local_info[51] == PON_OAM_CTC_EXT_TLV_LIST_BYTES);
 }
 
+static void establish_stable_discovery(struct pon_oam_session *session,
+				       const struct pon_oam_identity *id)
+{
+	uint8_t local_info[PON_OAM_FRAME_MAX], peer[PON_OAM_FRAME_MAX], output[PON_OAM_FRAME_MAX];
+	uint8_t peer_local[14] = {1, 0, 1, 0, 0x0f, 5, 0xee, 0, 0x11, 0x22, 0x33, 0x44, 0x55, 0};
+	size_t len;
+
+	len = pon_oam_information(session, id, local_info);
+	assert(len >= 60);
+	pon_oam_information_sent(session, local_info);
+	init_info_frame(peer, 0x0050, peer_local);
+	peer[34] = 2;
+	peer[35] = 16;
+	memcpy(peer + 36, local_info + 20, 14);
+	assert(pon_oam_receive(session, id, peer, 60, output) == PON_OAM_HANDLED);
+	assert(pon_oam_discovery_complete(session));
+	assert(session->discovery_stable_boot_ms > 0);
+}
+
+static void test_mac_discovery_grace_and_loid_guards(void)
+{
+	struct pon_oam_identity loid_id = {
+		.mac = {2, 1, 2, 3, 4, 5},
+		.loid = "user123",
+		.loid_configured = true,
+	};
+	struct pon_oam_session session;
+	uint8_t data[PON_OAM_FRAME_MAX], output[PON_OAM_FRAME_MAX];
+	uint64_t t0;
+	size_t length;
+
+	/* 1) MAC-mode discovery waits out the 5 s settle window before accepting. */
+	reset_session(&session);
+	establish_stable_discovery(&session, &identity);
+	t0 = session.discovery_stable_boot_ms;
+	assert(session.auth == PON_AUTH_WAITING && !session.auth_succeeded);
+	assert(!strcmp(pon_oam_auth_mode(&session, false), "none"));
+	assert(!pon_oam_poll_mac_auth(&session, &identity, t0 + PON_OAM_MAC_AUTH_SETTLE_MS - 1));
+	assert(session.auth == PON_AUTH_WAITING && session.auth_successes == 0);
+
+	/* Single CTC SET (e.g. c7/8024) during grace window stays waiting. */
+	send_one_set(&session, 0xc7);
+	assert(session.auth_set_attributes == 1 && session.auth == PON_AUTH_WAITING);
+
+	/* At t0 + 5000 ms, MAC discovery fallback accepts exactly once as MAC mode. */
+	assert(pon_oam_poll_mac_auth(&session, &identity, t0 + PON_OAM_MAC_AUTH_SETTLE_MS));
+	assert(session.auth == PON_AUTH_ACCEPTED && session.auth_succeeded);
+	assert(session.auth_source == PON_AUTH_SOURCE_MAC_DISCOVERY);
+	assert(!strcmp(pon_oam_auth_mode(&session, false), "mac"));
+	assert(session.auth_successes == 1);
+	assert(!pon_oam_poll_mac_auth(&session, &identity, t0 + PON_OAM_MAC_AUTH_SETTLE_MS + 1000));
+	assert(session.auth_successes == 1);
+
+	/* 2) Late type-5 challenge after quiet MAC_DISCOVERY (still < 3 SETs)
+	 *    revokes provisional MAC_DISCOVERY and rolls back auth_successes. */
+	assert(send_challenge(&session, 26) == 63);
+	assert(session.auth == PON_AUTH_CHALLENGE);
+	assert(!session.auth_succeeded);
+	assert(session.auth_source == PON_AUTH_SOURCE_NONE);
+	assert(!strcmp(pon_oam_auth_mode(&session, false), "loid"));
+	assert(session.auth_successes == 0);
+	assert(!pon_oam_poll_mac_auth(&session, &identity, t0 + 60000));
+
+	/* 3) Live MAC-auth OLT order A: OLT sends 3 probing 05 01 challenges with
+	 *    no 05 03/05 04 result, then pushes >= 3 CTC SET attributes (stock
+	 *    eponoamd 0x418728 accepts as MAC mode / CTC_SET_PROGRESS). */
+	reset_session(&session);
+	establish_stable_discovery(&session, &identity);
+	assert(send_challenge(&session, 26) == 63);
+	assert(send_challenge(&session, 26) == 63);
+	assert(send_challenge(&session, 26) == 63);
+	assert(session.auth_challenges == 3 && !session.auth_result_seen);
+	assert(session.auth == PON_AUTH_CHALLENGE);
+	assert(!strcmp(pon_oam_auth_mode(&session, false), "loid"));
+	send_one_set(&session, 7);
+	send_one_set(&session, 9);
+	assert(session.auth == PON_AUTH_CHALLENGE && !session.auth_succeeded);
+	send_one_set(&session, 0xc7);
+	assert(session.auth == PON_AUTH_ACCEPTED && session.auth_succeeded);
+	assert(session.auth_source == PON_AUTH_SOURCE_CTC_SET_PROGRESS);
+	assert(!strcmp(pon_oam_auth_mode(&session, false), "mac"));
+	assert(session.auth_successes == 1);
+
+	/* 4) Live MAC-auth OLT order B: OLT sends >= 3 CTC SET attributes BEFORE
+	 *    sending probing 05 01 challenges (no 05 03/05 04).  Stock eponoamd
+	 *    0x418d60 replies to 05 01 without revoking CTC_SET_PROGRESS. */
+	assert(send_challenge(&session, 26) == 63);
+	assert(session.auth == PON_AUTH_ACCEPTED && session.auth_succeeded);
+	assert(session.auth_source == PON_AUTH_SOURCE_CTC_SET_PROGRESS);
+	assert(!strcmp(pon_oam_auth_mode(&session, false), "mac"));
+	assert(session.auth_successes == 1);
+
+	/* Completing 3 CTC SETs after MAC_DISCOVERY upgrades source without double-counting. */
+	reset_session(&session);
+	establish_stable_discovery(&session, &identity);
+	t0 = session.discovery_stable_boot_ms;
+	assert(pon_oam_poll_mac_auth(&session, &identity, t0 + PON_OAM_MAC_AUTH_SETTLE_MS));
+	assert(session.auth_source == PON_AUTH_SOURCE_MAC_DISCOVERY && session.auth_successes == 1);
+	send_one_set(&session, 7);
+	send_one_set(&session, 9);
+	send_one_set(&session, 0xc7);
+	assert(session.auth_source == PON_AUTH_SOURCE_CTC_SET_PROGRESS && session.auth_successes == 1);
+	assert(!strcmp(pon_oam_auth_mode(&session, false), "mac"));
+
+	/* 5) Late type-5 accept after provisional MAC discovery or 3-SET upgrades
+	 *    to CTC_RESULT / LOID mode without double-counting auth_successes. */
+	assert(send_result(&session, PON_OAM_CTC_AUTH_ACCEPT, 0, 0) == PON_OAM_HANDLED);
+	assert(session.auth == PON_AUTH_ACCEPTED && session.auth_result_seen);
+	assert(session.auth_source == PON_AUTH_SOURCE_CTC_RESULT);
+	assert(!strcmp(pon_oam_auth_mode(&session, false), "loid"));
+	assert(session.auth_successes == 1);
+
+	/* 6) Explicit reject overrides provisional MAC/3-SET accept, rolls back
+	 *    auth_successes, and blocks all subsequent MAC fallback / 3-SET paths. */
+	reset_session(&session);
+	establish_stable_discovery(&session, &identity);
+	t0 = session.discovery_stable_boot_ms;
+	assert(send_result(&session, PON_OAM_CTC_AUTH_REJECT, 1, 1) == PON_OAM_HANDLED);
+	assert(!pon_oam_poll_mac_auth(&session, &identity, t0 + 60000));
+	send_one_set(&session, 7);
+	send_one_set(&session, 9);
+	send_one_set(&session, 0xc7);
+	assert(session.auth == PON_AUTH_REJECTED && !session.auth_succeeded);
+	assert(!strcmp(pon_oam_auth_mode(&session, false), "loid"));
+
+	reset_session(&session);
+	establish_stable_discovery(&session, &identity);
+	t0 = session.discovery_stable_boot_ms;
+	assert(pon_oam_poll_mac_auth(&session, &identity, t0 + PON_OAM_MAC_AUTH_SETTLE_MS));
+	assert(session.auth_successes == 1);
+	assert(send_result(&session, PON_OAM_CTC_AUTH_REJECT, 1, 2) == PON_OAM_HANDLED);
+	assert(session.auth == PON_AUTH_REJECTED && !session.auth_succeeded);
+	assert(!strcmp(pon_oam_auth_mode(&session, false), "loid"));
+	assert(session.auth_successes == 0 && session.auth_failures == 1);
+
+	/* 7) Configured LOID disables quiet 5 s MAC discovery fallback (shows LOID
+	 *    waiting), while active 3-SET provisioning without a type-5 verdict
+	 *    still matches stock eponoamd MAC mode until an explicit type-5 result. */
+	reset_session(&session);
+	establish_stable_discovery(&session, &loid_id);
+	t0 = session.discovery_stable_boot_ms;
+	assert(!pon_oam_poll_mac_auth(&session, &loid_id, t0 + 60000));
+	assert(session.auth == PON_AUTH_WAITING && !session.auth_succeeded);
+	assert(!strcmp(pon_oam_auth_mode(&session, true), "loid"));
+	frame(data, PON_OAM_CTC_TYPE_SET);
+	length = attribute(data, 22, 7, 0x1234);
+	length = attribute(data, length, 9, 0x1234);
+	length = attribute(data, length, 0xc7, 0x1234);
+	assert(pon_oam_receive(&session, &loid_id, data, length, output) > PON_OAM_HANDLED);
+	assert(session.auth == PON_AUTH_ACCEPTED && session.auth_succeeded);
+	assert(session.auth_source == PON_AUTH_SOURCE_CTC_SET_PROGRESS);
+	assert(!strcmp(pon_oam_auth_mode(&session, true), "mac"));
+	assert(send_result(&session, PON_OAM_CTC_AUTH_REJECT, 1, 1) == PON_OAM_HANDLED);
+	assert(session.auth == PON_AUTH_REJECTED && session.auth_successes == 0);
+	assert(!strcmp(pon_oam_auth_mode(&session, true), "loid"));
+}
+
+static void test_onu_sn_versions_and_ctc_dba(void)
+{
+	static const uint8_t ver_38[] = {0x01, 0x13, 0x20, 0x21, 0xc1, 0xc2, 0xc3};
+	static const uint8_t ver_54[] = {0x30, 0xc4, 0xc5};
+	struct pon_oam_identity eq_id = {
+		.mac = {2, 1, 2, 3, 4, 5},
+		.vendor = {'Y', 'H', 'T', 'C'},
+		.model = {'1', '5', '7', '0'},
+		.equipment = "PT1570-H10-C",
+		.hardware = "V21.13.22",
+		.software = "3.04.15722U01",
+	};
+	struct pon_oam_session session;
+	uint8_t input[PON_OAM_FRAME_MAX], output[PON_OAM_FRAME_MAX];
+	size_t i;
+
+	/* 1) ONU SN (0xC7/0x0001) returns 38B for <=0x21 / 0xc1..0xc3 and 54B for 0x30 / 0xc4 / 0xc5. */
+	for (i = 0; i < sizeof(ver_38); i++) {
+		reset_session(&session);
+		session.extension_version = ver_38[i];
+		frame(input, PON_OAM_CTC_TYPE_GET);
+		memcpy(input + 22, "\xc7\x00\x01\x00", 4);
+		assert(pon_oam_receive(&session, &eq_id, input, 60, output) == 65);
+		assert(output[21] == 2 && output[22] == 0xc7 && output[24] == 1);
+		assert(output[25] == 38 && output[64] == 0);
+	}
+	for (i = 0; i < sizeof(ver_54); i++) {
+		reset_session(&session);
+		session.extension_version = ver_54[i];
+		frame(input, PON_OAM_CTC_TYPE_GET);
+		memcpy(input + 22, "\xc7\x00\x01\x00", 4);
+		assert(pon_oam_receive(&session, &eq_id, input, 60, output) == 81);
+		assert(output[21] == 2 && output[22] == 0xc7 && output[24] == 1);
+		assert(output[25] == 54 && output[80] == 0);
+		/* Right-aligned 16-byte Equipment ID at onu[38..53] -> output[64..79]. */
+		assert(!memcmp(output + 26 + 38, "\0\0\0\0PT1570-H10-C", 16));
+	}
+
+	/* 2) CTC opcode 0x0A (DBA queue-set thresholds GET & SET). */
+	reset_session(&session);
+	frame(input, PON_OAM_CTC_TYPE_DBA);
+	input[22] = PON_OAM_CTC_DBA_GET_REQ;
+	assert(pon_oam_receive(&session, &eq_id, input, 60, output) == 60);
+	assert(output[21] == PON_OAM_CTC_TYPE_DBA);
+	assert(output[22] == PON_OAM_CTC_DBA_GET_RESP);
+	assert(output[23] == 2 && output[24] == 0xff);
+	for (i = 25; i < 41; i++)
+		assert(output[i] == 0xff);
+
+	/* SET with 3 queue sets (2 threshold sets: bitmap 0x05 -> q0,q2; bitmap 0x80 -> q7). */
+	frame(input, PON_OAM_CTC_TYPE_DBA);
+	input[22] = PON_OAM_CTC_DBA_SET_REQ;
+	input[23] = 3;
+	input[24] = 0x05;
+	input[25] = 0x01; input[26] = 0x00; /* q0 = 0x0100 */
+	input[27] = 0x04; input[28] = 0x00; /* q2 = 0x0400 */
+	input[29] = 0x80;
+	input[30] = 0x10; input[31] = 0x00; /* q7 = 0x1000 */
+	assert(pon_oam_receive(&session, &eq_id, input, 60, output) == 60);
+	assert(output[21] == PON_OAM_CTC_TYPE_DBA);
+	assert(output[22] == PON_OAM_CTC_DBA_SET_RESP);
+	assert(output[23] == 1); /* Set ACK */
+	assert(!memcmp(output + 24, "\x03\x05\x01\x00\x04\x00\x80\x10\x00", 9));
+	assert(session.provisioning_seen);
+
+	/* Subsequent GET reads back the stored DBA thresholds. */
+	frame(input, PON_OAM_CTC_TYPE_DBA);
+	input[22] = PON_OAM_CTC_DBA_GET_REQ;
+	assert(pon_oam_receive(&session, &eq_id, input, 60, output) == 60);
+	assert(output[22] == PON_OAM_CTC_DBA_GET_RESP);
+	assert(!memcmp(output + 23, "\x03\x05\x01\x00\x04\x00\x80\x10\x00", 9));
+
+	/* Invalid queue-set count or truncated payload fails without mutating state. */
+	frame(input, PON_OAM_CTC_TYPE_DBA);
+	input[22] = PON_OAM_CTC_DBA_SET_REQ;
+	input[23] = 1;
+	assert(pon_oam_receive(&session, &eq_id, input, 60, output) < 0);
+	input[23] = 2;
+	input[24] = 0xff;
+	assert(pon_oam_receive(&session, &eq_id, input, 30, output) < 0);
+	assert(session.dba_sets == 2 && session.dba_report[0] == 0x05);
+}
+
 int main(void)
 {
 	test_three_set_progress();
@@ -601,6 +841,8 @@ int main(void)
 	test_loid_challenge_and_non_loid_nak();
 	test_post_auth_revision_and_vendor_tail_updates();
 	test_initial_eval_revision_and_ctc_extensions();
-	puts("PASS: OEM SET progress/result gates, bounded auth, challenge persistence, duration/reset, flags, LOID/NAK, post-auth revision, eval/keepalive/ext-TLV");
+	test_mac_discovery_grace_and_loid_guards();
+	test_onu_sn_versions_and_ctc_dba();
+	puts("PASS: OEM SET progress/result gates, MAC grace fallback, LOID guards, ONU SN 0x30/0xc4/0xc5, CTC 0x0A DBA");
 	return 0;
 }

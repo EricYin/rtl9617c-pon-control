@@ -21,7 +21,7 @@ static const struct board_profile board_profiles[] = {
 	{ "tianyi,tyfca1", "TYZD", "FCA1", "TYFCA1", "V1.0.0", "V1.0.4", 0x80 },
 	{ "youhua,pt1500-h01", "YHTC", "1500", "PT1500-H01", "PT1500R_V01", "V6.05.1001", 0xb0 },
 	{ "youhua,pt1500", "YHTC", "1500", "PT1500-H10", "PT1500R_V01", "V6.05.1001", 0xb0 },
-	{ "youhua,pt1570", "YHTC", "1570", "PT1570-H10", "PT1570_V01", NULL, 0xb0 },
+	{ "youhua,pt1570", "YHTC", "1570", "PT1570-H10-C", "V21.13.22", "3.04.15722U01", 0xb0 },
 };
 
 static bool read_trimmed(const char *path, char *out, size_t capacity)
