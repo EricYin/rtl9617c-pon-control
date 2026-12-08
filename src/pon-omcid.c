@@ -84,6 +84,8 @@ static const char *json_uint_or_null(const char *text)
 		if (*p < '0' || *p > '9')
 			return "null";
 	}
+	while (text[0] == '0' && text[1] != '\0')
+		text++;
 	return text;
 }
 

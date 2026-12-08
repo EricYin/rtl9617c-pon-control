@@ -12,7 +12,10 @@ pub const EXTENDED_HEADER_LEN: usize = 10;
 pub const EXTENDED_MAX_PDU_LEN: usize = 1980;
 pub const DEVICE_ID_BASELINE: u8 = 0x0a;
 pub const DEVICE_ID_EXTENDED: u8 = 0x0b;
-pub const BASELINE_VALUE_CAPACITY: usize = 29;
+// ITU-T G.988 A.3.9: Baseline Get reserves bytes 36..39 for optional/execution masks (25B values).
+pub const BASELINE_GET_VALUE_CAPACITY: usize = 25;
+// ITU-T G.988 A.3.26: Baseline Get-Next carries up to 29B of table data in bytes 11..40.
+pub const BASELINE_GET_NEXT_VALUE_CAPACITY: usize = 29;
 pub const BASELINE_AVC_VALUE_CAPACITY: usize = 30;
 pub const BASELINE_UPLOAD_VALUE_CAPACITY: usize = 26;
 pub const EXTENDED_GET_VALUE_CAPACITY: usize = EXTENDED_MAX_PDU_LEN - EXTENDED_HEADER_LEN - 7;
@@ -160,14 +163,14 @@ impl<'a> Request<'a> {
 
     pub fn get_value_capacity(&self) -> usize {
         match self.encoding {
-            Encoding::Baseline => BASELINE_VALUE_CAPACITY,
+            Encoding::Baseline => BASELINE_GET_VALUE_CAPACITY,
             Encoding::Extended => EXTENDED_GET_VALUE_CAPACITY,
         }
     }
 
     pub fn get_next_value_capacity(&self) -> usize {
         match self.encoding {
-            Encoding::Baseline => BASELINE_VALUE_CAPACITY,
+            Encoding::Baseline => BASELINE_GET_NEXT_VALUE_CAPACITY,
             Encoding::Extended => EXTENDED_GET_NEXT_VALUE_CAPACITY,
         }
     }
@@ -472,5 +475,20 @@ mod tests {
         frame[3] = DEVICE_ID_BASELINE;
         let request = Request::parse(&frame).unwrap();
         assert_eq!(request.action, ACTION_GET);
+    }
+
+    #[test]
+    fn baseline_get_reserves_optional_and_execution_mask_bytes() {
+        let mut frame = [0u8; BASELINE_LEN];
+        frame[2] = ACTION_GET;
+        frame[3] = DEVICE_ID_BASELINE;
+        let request = Request::parse(&frame).unwrap();
+        assert_eq!(request.get_value_capacity(), 25);
+        assert_eq!(request.get_next_value_capacity(), 29);
+
+        let ok = Response::get_success(&request, 0x8000, &[0x5a; 25]).unwrap();
+        assert_eq!(&ok.as_bytes()[36..40], &[0, 0, 0, 0]);
+        assert!(Response::get_success(&request, 0x8000, &[0x5a; 26]).is_err());
+        assert!(Response::get_next_success(&request, 0x8000, &[0x5a; 29]).is_ok());
     }
 }

@@ -1,0 +1,3 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+/usr/bin/ucode /usr/share/rtl9617c/rename-netdevs.uc

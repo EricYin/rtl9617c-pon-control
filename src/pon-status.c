@@ -306,12 +306,31 @@ static bool json_string(const char *document, const char *key, char *output, siz
 	return true;
 }
 
+static void print_json_uint_or_null(const char *text)
+{
+	const unsigned char *p = (const unsigned char *)text;
+
+	if (!p || !*p) {
+		fputs("null", stdout);
+		return;
+	}
+	for (; *p; p++) {
+		if (*p < '0' || *p > '9') {
+			fputs("null", stdout);
+			return;
+		}
+	}
+	while (text[0] == '0' && text[1] != '\0')
+		text++;
+	fputs(text, stdout);
+}
+
 static void print_number_token(const char *text, const char *key)
 {
 	char value[64];
 
 	if (token_value(text, key, value, sizeof(value)))
-		fputs(value, stdout);
+		print_json_uint_or_null(value);
 	else
 		fputs("null", stdout);
 }
@@ -364,16 +383,16 @@ static void print_summary(const char *mode, const char *mpcp, const char *mac,
 		fputs("null", stdout);
 	fputs(",\"onu_id\":", stdout);
 	if (!epon && token_value(mac, "onu_id", value, sizeof(value)))
-		fputs(value, stdout);
+		print_json_uint_or_null(value);
 	else if (!epon && token_value(activation, "omcc_onu_id", value, sizeof(value)))
-		fputs(value, stdout);
+		print_json_uint_or_null(value);
 	else
 		fputs("null", stdout);
 	fputs(",\"omcc\":", stdout);
 	if (!epon && token_value(mac, "omcc", value, sizeof(value)))
-		fputs(value, stdout);
+		print_json_uint_or_null(value);
 	else if (!epon && token_value(activation, "omcc", value, sizeof(value)))
-		fputs(value, stdout);
+		print_json_uint_or_null(value);
 	else
 		fputs("null", stdout);
 	fputs(",\"ploam_rx\":", stdout);

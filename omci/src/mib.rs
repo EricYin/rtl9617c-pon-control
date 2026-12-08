@@ -766,7 +766,9 @@ impl Mib {
             values.extend_from_slice(&attribute.value);
         }
 
-        self.table_snapshot = table;
+        if let Some(snapshot) = table {
+            self.table_snapshot = Some(snapshot);
+        }
         match Response::get_success(request, returned_mask, &values) {
             Ok(response) => response,
             Err(_) => Response::new(request, RESULT_PARAMETER_ERROR),

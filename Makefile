@@ -2,7 +2,7 @@ include $(TOPDIR)/rules.mk
 
 PKG_NAME:=rtl9617c-pon-control
 PKG_VERSION:=0.11.0
-PKG_RELEASE:=6
+PKG_RELEASE:=7
 PKG_LICENSE:=GPL-2.0-or-later
 
 include $(INCLUDE_DIR)/package.mk
@@ -11,7 +11,7 @@ define Package/rtl9617c-pon-control
   SECTION:=net
   CATEGORY:=Network
   TITLE:=Native RTL9617C PON identity, EPON OAM and ITU OMCI control
-  DEPENDS:=@TARGET_rtl9617c +libuci +libgcc +ucode +ucode-mod-fs
+  DEPENDS:=@TARGET_rtl9617c +libuci +libgcc +ucode +ucode-mod-fs +ucode-mod-uci
 endef
 
 define Build/Prepare
@@ -67,7 +67,8 @@ define Package/rtl9617c-pon-control/install
 	$(INSTALL_DATA) ./omci/UPSTREAM $(1)/usr/share/rtl9617c/omci-UPSTREAM
 	$(INSTALL_BIN) ./files/etc/init.d/pon $(1)/etc/init.d/pon
 	$(INSTALL_BIN) ./files/etc/init.d/pon-leds $(1)/etc/init.d/pon-leds
-	$(INSTALL_BIN) ./files/usr/share/rtl9617c/rename-netdevs.uc $(1)/etc/uci-defaults/89-rtl9617c-lan-ports
+	$(INSTALL_BIN) ./files/usr/share/rtl9617c/rename-netdevs.uc $(1)/usr/share/rtl9617c/rename-netdevs.uc
+	$(INSTALL_BIN) ./files/etc/uci-defaults/89-rtl9617c-lan-ports $(1)/etc/uci-defaults/89-rtl9617c-lan-ports
 endef
 
 $(eval $(call BuildPackage,rtl9617c-pon-control))
