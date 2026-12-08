@@ -60,11 +60,47 @@
 
 /* Per-message OMCI diagnostics are opt-in; state transitions stay logged. */
 static volatile sig_atomic_t verbose;
+static volatile sig_atomic_t running = 1;
 
 static void toggle_verbose(int signal_number)
 {
 	(void)signal_number;
 	verbose = !verbose;
+}
+
+static void stop_daemon(int signal_number)
+{
+	(void)signal_number;
+	running = 0;
+}
+
+static const char *json_uint_or_null(const char *text)
+{
+	const unsigned char *p = (const unsigned char *)text;
+
+	if (!p || !*p)
+		return "null";
+	for (; *p; p++) {
+		if (*p < '0' || *p > '9')
+			return "null";
+	}
+	return text;
+}
+
+static FILE *open_private_temp(const char *path)
+{
+	int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, 0600);
+	FILE *stream;
+
+	if (fd < 0)
+		return NULL;
+	stream = fdopen(fd, "w");
+	if (!stream) {
+		int saved = errno;
+		close(fd);
+		errno = saved;
+	}
+	return stream;
 }
 
 static void secure_zero(void *ptr, size_t len)
@@ -237,7 +273,7 @@ static unsigned long long omci_restarts(void)
 {
 	char value[32] = "0", *end;
 	unsigned long long restarts;
-	int fd = open(PON_OMCI_RESTARTS, O_RDWR | O_CREAT | O_CLOEXEC, 0600);
+	int fd = open(PON_OMCI_RESTARTS, O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0600);
 	ssize_t length;
 
 	if (fd < 0)
@@ -287,6 +323,8 @@ static void publish_status_json(const struct omci_agent *agent,
 	read_attribute("data_path", data_path, sizeof(data_path));
 	attribute_token(mac, "protocol", protocol, sizeof(protocol));
 	attribute_token(mac, "activation", ploam_state, sizeof(ploam_state));
+	if (!ploam_state[0])
+		attribute_token(activation, "activation", ploam_state, sizeof(ploam_state));
 	attribute_token(mac, "onu_id", onu_id, sizeof(onu_id));
 	attribute_token(mac, "omcc", omcc, sizeof(omcc));
 	attribute_token(mac, "omcc_onu_id", omcc_onu_id, sizeof(omcc_onu_id));
@@ -306,7 +344,7 @@ static void publish_status_json(const struct omci_agent *agent,
 	link_up = if_nametoindex(PON_OMCI_INTERFACE) && strcmp(operstate, "down");
 	clock_gettime(CLOCK_BOOTTIME, &now);
 	snprintf(temporary, sizeof(temporary), "%s.%ld", PON_OMCI_STATUS_JSON, (long)getpid());
-	stream = fopen(temporary, "w");
+	stream = open_private_temp(temporary);
 	if (!stream)
 		return;
 	if (fprintf(stream,
@@ -315,17 +353,19 @@ static void publish_status_json(const struct omci_agent *agent,
 	    fprintf(stream, ",\"updated_ms\":%llu,\"mode\":",
 		(unsigned long long)now.tv_sec * 1000 + now.tv_nsec / 1000000) < 0 ||
 	    fputs_json_string(stream, protocol) < 0 ||
+	    fprintf(stream, ",\"onu_id\":%s,\"ploam_state\":",
+		json_uint_or_null(onu_id)) < 0 ||
+	    (ploam_state[0] ? fputs_json_string(stream, ploam_state) < 0
+			    : fputs("null", stream) == EOF) ||
 	    fprintf(stream,
-		",\"onu_id\":%s,\"ploam_state\":%s,\"omcc\":%s,"
-		"\"omcc_onu_id\":%s,\"ploam_rx\":%s,\"ploam_tx\":%s,"
+		",\"omcc\":%s,\"omcc_onu_id\":%s,\"ploam_rx\":%s,\"ploam_tx\":%s,"
 		"\"ploam_mic_errors\":%s,\"pon_omci_link_up\":%s,"
 		"\"omci_rx\":%llu,\"omci_tx\":%llu,\"omci_invalid\":%llu,"
 		"\"last_rx_type\":%u,\"last_rx_tid\":%u,"
 		"\"last_tx_type\":%u,\"last_tx_tid\":%u,\"last_error\":",
-		onu_id[0] ? onu_id : "null", ploam_state[0] ? ploam_state : "null",
-		omcc[0] ? omcc : "null", omcc_onu_id[0] ? omcc_onu_id : "null",
-		ploam_rx[0] ? ploam_rx : "null", ploam_tx[0] ? ploam_tx : "null",
-		mic_errors[0] ? mic_errors : "null", link_up ? "true" : "false",
+		json_uint_or_null(omcc), json_uint_or_null(omcc_onu_id),
+		json_uint_or_null(ploam_rx), json_uint_or_null(ploam_tx),
+		json_uint_or_null(mic_errors), link_up ? "true" : "false",
 		received, transmitted, invalid, observation->last_rx_type,
 		observation->last_rx_tid, observation->last_tx_type, observation->last_tx_tid) < 0 ||
 	    fputs_json_string(stream, observation->last_error[0] ? observation->last_error : "none") < 0 ||
@@ -472,7 +512,7 @@ static int publish_status(const char *path, const char *starttime,
 
 	clock_gettime(CLOCK_BOOTTIME, &now);
 	snprintf(temporary, sizeof(temporary), "%s.%ld", path, (long)getpid());
-	stream = fopen(temporary, "w");
+	stream = open_private_temp(temporary);
 	if (!stream) return -errno;
 	if (fprintf(stream, "pid=%ld process_start=%s updated_ms=%llu rx=%llu tx=%llu invalid=%llu paths=%u error=%d session=%llu auth=%u olt=%d olt_vendor=%s olt_equipment=%s olt_version=%s\n",
 	    (long)getpid(), starttime, (unsigned long long)now.tv_sec * 1000 + now.tv_nsec / 1000000,
@@ -553,6 +593,8 @@ int main(int argc, char **argv)
 	}
 	umask(0077);
 	openlog("pon-omcid", LOG_PID, LOG_DAEMON);
+	signal(SIGTERM, stop_daemon);
+	signal(SIGINT, stop_daemon);
 	signal(SIGUSR1, toggle_verbose);
 	verbose = verbose_option || config_log_verbose();
 	result = read_starttime(starttime);
@@ -581,7 +623,7 @@ int main(int argc, char **argv)
 	}
 	setsockopt(fd, SOL_PACKET, PACKET_IGNORE_OUTGOING, &enabled, sizeof(enabled));
 	pollfd = (struct pollfd){.fd = fd, .events = POLLIN};
-	for (;;) {
+	while (running) {
 		paths_configured(&session);
 		int length;
 
@@ -710,11 +752,12 @@ int main(int argc, char **argv)
 				observation.avc++;
 		}
 	}
-	perror("OMCI transport");
+	if (running)
+		perror("OMCI transport");
 	if (close(fd))
 		syslog(LOG_WARNING, "OMCI socket close: %s", strerror(errno));
 	rtl9617c_omci_free(agent);
 	unlink(PON_OMCI_STATUS);
 	unlink(PON_OMCI_STATUS_JSON);
-	return 1;
+	return running ? 1 : 0;
 }

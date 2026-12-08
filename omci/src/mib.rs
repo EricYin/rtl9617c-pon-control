@@ -744,7 +744,9 @@ impl Mib {
                     .values()
                     .flat_map(|row| row.iter().copied())
                     .collect::<Vec<_>>();
-                if 4 + bytes.len() > request.get_value_capacity() {
+                /* ITU-T G.988: Get on a table returns only the 4-byte total length;
+                 * Get-Next paginates snapshot.bytes within get_next_value_capacity(). */
+                if values.len() + 4 > request.get_value_capacity() {
                     return Response::new(request, RESULT_PARAMETER_ERROR);
                 }
                 values.extend_from_slice(&(bytes.len() as u32).to_be_bytes());
@@ -2488,7 +2490,7 @@ mod tests {
     }
 
     #[test]
-    fn baseline_get_of_non_empty_table_reports_parameter_error() {
+    fn baseline_get_and_get_next_paginates_tables_exceeding_baseline_capacity() {
         let mut mib = Mib::from_identity(&IdentityConfig::default());
         let payload = [0u8, 0, 0];
         let create = Request {
@@ -2504,6 +2506,8 @@ mod tests {
         };
         assert_eq!(mib.dispatch(&create).result(), Some(RESULT_SUCCESS));
 
+        /* Class 171 attr 6 ships 3 default rows (48 B > 29 B baseline capacity);
+         * adding 2 more rows gives 80 B across 3 Baseline Get-Next frames. */
         let table = mib
             .entities
             .get_mut(&(CLASS_EXTENDED_VLAN_TAGGING, 1))
@@ -2514,8 +2518,15 @@ mod tests {
         for key in [1u8, 2] {
             let mut row = [0u8; 16];
             row[0] = key;
+            row[15] = 0xa0 + key;
             table.table_rows.insert(vec![key], row.to_vec());
         }
+        let expected_bytes: Vec<u8> = table
+            .table_rows
+            .values()
+            .flat_map(|row| row.iter().copied())
+            .collect();
+        assert!(expected_bytes.len() > 29);
 
         let empty: [u8; 0] = [];
         let get = Request {
@@ -2529,7 +2540,57 @@ mod tests {
             payload: &empty,
             content: &empty,
         };
-        assert_eq!(mib.dispatch(&get).result(), Some(RESULT_PARAMETER_ERROR));
+        let get_resp = mib.dispatch(&get);
+        assert_eq!(get_resp.result(), Some(RESULT_SUCCESS));
+        let get_frame = get_resp.as_bytes();
+        assert_eq!(get_frame.len(), 44);
+        /* Baseline Get response: bytes 11..15 carry big-endian u32 table length */
+        let reported_len = u32::from_be_bytes([
+            get_frame[11],
+            get_frame[12],
+            get_frame[13],
+            get_frame[14],
+        ]) as usize;
+        assert_eq!(reported_len, expected_bytes.len());
+
+        let mut reassembled = Vec::new();
+        let mut seq = 0u16;
+        while reassembled.len() < reported_len {
+            let seq_bytes = seq.to_be_bytes();
+            let get_next = Request {
+                encoding: crate::protocol::Encoding::Baseline,
+                tci: seq + 2,
+                message_type: ACTION_GET_NEXT,
+                action: ACTION_GET_NEXT,
+                class_id: CLASS_EXTENDED_VLAN_TAGGING,
+                entity_id: 1,
+                attribute_mask: attribute_bit(6).unwrap(),
+                payload: &seq_bytes,
+                content: &seq_bytes,
+            };
+            let gn_resp = mib.dispatch(&get_next);
+            assert_eq!(gn_resp.result(), Some(RESULT_SUCCESS));
+            let gn_frame = gn_resp.as_bytes();
+            assert_eq!(gn_frame.len(), 44);
+            let take = (reported_len - reassembled.len()).min(29);
+            reassembled.extend_from_slice(&gn_frame[11..11 + take]);
+            seq += 1;
+        }
+        assert_eq!(reassembled, expected_bytes);
+
+        /* Also verify mandatory Class 287 (OMCI) attr 1 ME Type Table (> 25 B) succeeds on Baseline */
+        let get_omci = Request {
+            encoding: crate::protocol::Encoding::Baseline,
+            tci: 99,
+            message_type: ACTION_GET,
+            action: ACTION_GET,
+            class_id: CLASS_OMCI,
+            entity_id: 0,
+            attribute_mask: attribute_bit(1).unwrap(),
+            payload: &empty,
+            content: &empty,
+        };
+        assert_eq!(mib.dispatch(&get_omci).result(), Some(RESULT_SUCCESS));
     }
 
     #[test]
