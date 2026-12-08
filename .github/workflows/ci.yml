@@ -17,11 +17,38 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: Install build deps for host ucode
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq cmake libjson-c-dev
+
       - name: Run C OAM/defaults unit tests (ASan + UBSan)
         run: make -C tests check
 
       - name: Run Rust OMCI unit tests
         run: cargo test --manifest-path omci/Cargo.toml --locked
+
+      - name: Build pinned host ucode and compile-check ucode scripts
+        run: |
+          set -euo pipefail
+          tmpdir=$(mktemp -d)
+          trap 'rm -rf "$tmpdir"' EXIT
+          UCODE_SHA="dcfb42fce160eba72cb351875cf3380d6c00270e"
+          git init -q "$tmpdir/ucode"
+          git -C "$tmpdir/ucode" fetch --depth=1 https://github.com/ucode-lang/ucode.git "$UCODE_SHA"
+          git -C "$tmpdir/ucode" checkout -q FETCH_HEAD
+          cmake -S "$tmpdir/ucode" -B "$tmpdir/build" \
+            -DFS_SUPPORT=ON -DMATH_SUPPORT=ON \
+            -DDEBUG_SUPPORT=OFF -DIO_SUPPORT=OFF -DNETADDR_SUPPORT=OFF \
+            -DFFI_SUPPORT=OFF -DUBUS_SUPPORT=OFF -DUCI_SUPPORT=OFF \
+            -DRTNL_SUPPORT=OFF -DNL80211_SUPPORT=OFF -DRESOLV_SUPPORT=OFF \
+            -DSTRUCT_SUPPORT=OFF -DULOOP_SUPPORT=OFF -DLOG_SUPPORT=OFF \
+            -DSOCKET_SUPPORT=OFF -DSERIAL_SUPPORT=OFF -DZLIB_SUPPORT=OFF \
+            -DDIGEST_SUPPORT=OFF -DDIGEST_SUPPORT_EXTENDED=OFF
+          cmake --build "$tmpdir/build" -j"$(nproc)"
+          mkdir -p "$tmpdir/stubs"
+          printf 'export function cursor() { return null; }\n' > "$tmpdir/stubs/uci.uc"
+          for uc in files/pon-leds.uc files/usr/share/rtl9617c/rename-netdevs.uc; do
+            "$tmpdir/build/ucode" -L "$tmpdir/build/*.so" -L "$tmpdir/stubs/*.uc" -c -o "$tmpdir/uc.out" "$uc"
+          done
 
       - name: Validate shell scripts and uci-defaults
         run: |
@@ -30,8 +57,11 @@ jobs:
             head -n 1 "$f" | grep -q '^#!/bin/sh' || { echo "FAIL: uci-defaults script $f must use #!/bin/sh" >&2; exit 1; }
             sh -n "$f"
           done
-          find files -type f \( -path '*/init.d/*' -o -path '*/hotplug.d/*' -o -name '*.sh' \) | while IFS= read -r f; do
-            if head -n 1 "$f" | grep -q '^#!/bin/sh'; then
+          find files -type f \( -path '*/init.d/*' -o -path '*/hotplug.d/*' -o -name '*.sh' -o -name '*.init' \) | while IFS= read -r f; do
+            shebang="$(head -n 1 "$f")"
+            if printf '%s\n' "$shebang" | grep -Eq '^#![[:space:]]*(/(usr/)?bin/(env[[:space:]]+)?)(sh|ash|dash)([[:space:]]|$)'; then
+              sh -n "$f"
+            elif [[ "$shebang" != '#!'* ]]; then
               sh -n "$f"
             fi
           done
