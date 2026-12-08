@@ -1,0 +1,26 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  checks:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Run C OAM/defaults unit tests (ASan + UBSan)
+        run: make -C tests check
+
+      - name: Run Rust OMCI unit tests
+        run: cargo test --manifest-path omci/Cargo.toml --locked
+
+      - name: Validate shell scripts
+        run: |
+          set -euo pipefail
+          find files -type f \( -path '*/init.d/*' -o -path '*/hotplug.d/*' -o -path '*/uci-defaults/*' -o -name '*.sh' \) | while read -r f; do
+            head -n 1 "$f" | grep -q '^#!/bin/sh' && sh -n "$f"
+          done
