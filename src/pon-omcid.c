@@ -551,6 +551,7 @@ int main(int argc, char **argv)
 		fprintf(stderr, "Usage: pon-omcid [--json|--verbose]\n");
 		return 2;
 	}
+	umask(0077);
 	openlog("pon-omcid", LOG_PID, LOG_DAEMON);
 	signal(SIGUSR1, toggle_verbose);
 	verbose = verbose_option || config_log_verbose();
